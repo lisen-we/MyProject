@@ -1,0 +1,5 @@
+<RCC>
+ <qresource prefix="/chatroom">
+  <file alias="default_avatar.png">resources/default_avatar.png</file>
+ </qresource>
+</RCC>

@@ -423,95 +423,7 @@
        </item>
       </layout>
      </widget>
-     <widget class="QWidget" name="loggedInPage">
-      <layout class="QVBoxLayout" name="successLayout">
-       <item>
-        <spacer name="successTopSpacer">
-         <property name="orientation">
-          <enum>Qt::Vertical</enum>
-         </property>
-         <property name="sizeHint" stdset="0">
-          <size>
-           <width>20</width>
-           <height>40</height>
-          </size>
-         </property>
-        </spacer>
-       </item>
-       <item>
-        <widget class="QLabel" name="successTitleLabel">
-         <property name="text">
-          <string>登录成功</string>
-         </property>
-         <property name="alignment">
-          <set>Qt::AlignCenter</set>
-         </property>
-         <property name="styleSheet">
-          <string>font-size: 24px; color: #15803d; font-weight: bold;</string>
-         </property>
-        </widget>
-       </item>
-       <item>
-        <widget class="QLabel" name="currentAccount">
-         <property name="text">
-          <string></string>
-         </property>
-         <property name="alignment">
-          <set>Qt::AlignCenter</set>
-         </property>
-        </widget>
-       </item>
-       <item>
-        <widget class="QLabel" name="successDescriptionLabel">
-         <property name="text">
-          <string>欢迎回来，已与聊天室服务器建立连接。</string>
-         </property>
-         <property name="alignment">
-          <set>Qt::AlignCenter</set>
-         </property>
-         <property name="wordWrap">
-          <bool>true</bool>
-         </property>
-        </widget>
-       </item>
-       <item>
-        <spacer name="successButtonSpacer">
-         <property name="orientation">
-          <enum>Qt::Vertical</enum>
-         </property>
-         <property name="sizeType">
-          <enum>QSizePolicy::Fixed</enum>
-         </property>
-         <property name="sizeHint" stdset="0">
-          <size>
-           <width>0</width>
-           <height>20</height>
-          </size>
-         </property>
-        </spacer>
-       </item>
-       <item>
-        <widget class="QPushButton" name="returnToLoginButton">
-         <property name="text">
-          <string>断开连接，返回登录</string>
-         </property>
-        </widget>
-       </item>
-       <item>
-        <spacer name="successBottomSpacer">
-         <property name="orientation">
-          <enum>Qt::Vertical</enum>
-         </property>
-         <property name="sizeHint" stdset="0">
-          <size>
-           <width>20</width>
-           <height>40</height>
-          </size>
-         </property>
-        </spacer>
-       </item>
-      </layout>
-     </widget>
+
     </widget>
    </item>
    <item>
@@ -558,7 +470,7 @@
   <tabstop>registerPassword</tabstop>
   <tabstop>confirmPassword</tabstop>
   <tabstop>registerButton</tabstop>
-  <tabstop>returnToLoginButton</tabstop>
+
  </tabstops>
  <resources />
  <connections />

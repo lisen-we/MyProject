@@ -13,8 +13,6 @@ LoginPage::LoginPage(QWidget* parent)
         [this]() { ui_->loginPassword->setFocus(); });
     connect(ui_->registerButton, &QPushButton::clicked, this, &LoginPage::HandleSignUp);
     connect(ui_->confirmPassword, &QLineEdit::returnPressed, this, &LoginPage::HandleSignUp);
-    connect(ui_->returnToLoginButton, &QPushButton::clicked,
-        &connection_, &ClientConnection::DisconnectFromServer);
 
     connect(ui_->connectButton, &QPushButton::clicked, this, [this]()
     {
@@ -41,8 +39,7 @@ LoginPage::LoginPage(QWidget* parent)
         }
         else if (type == LoginRequestType)
         {
-            ui_->currentAccount->setText(QStringLiteral("当前账号：%1").arg(pendingAccount_));
-            ui_->pages->setCurrentIndex(1);
+            emit LoginSucceeded();
         }
     });
     RefreshConnectionState();

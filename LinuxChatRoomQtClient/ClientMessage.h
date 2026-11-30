@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ServerMessage.h"
 #include <QtCore/QByteArray>
 #include <QtCore/QObject>
 #include <QtCore/QString>
@@ -8,6 +9,8 @@
 
 constexpr quint16 LoginRequestType = 1;
 constexpr quint16 CreateUserRequestType = 4;
+constexpr quint16 SelfInformationRequestType = 5;
+constexpr quint16 GroupChatRequestType = 2;
 
 // These entry points use the input stored in the application's TCP connection.
 void SendCreateUserRequest();
@@ -27,11 +30,19 @@ public:
     bool IsConnected() const;
     bool IsConnecting() const;
     bool IsBusy() const;
+    bool IsAuthenticated() const;
+    QString AuthenticatedAccount() const;
+    // 0x0005 has an empty body and uses this connection's authenticated session.
+    void RequestSelfInformation();
+    // 0x0002 body: room:u32, text length:u32, UTF-8 text. No response is expected.
+    bool SendGroupChatRequest(quint32 roomId, const QString& text);
 
 signals:
     void StateChanged();
     void StatusMessage(const QString& message, bool isError);
     void RequestFinished(quint16 requestType, bool succeeded);
+    void SelfInformationReceived(const UserProfile& profile);
+    void GroupChatReceived(const GroupChatMessage& message);
 
 private:
     explicit ClientConnection(QObject* parent);
@@ -42,6 +53,7 @@ private:
     void ReadServerMessages();
     void ResetRequest();
     void FailConnection(const QString& message);
+    void ResetSession();
 
     QTcpSocket socket_;
     QTimer connectTimer_;
@@ -56,4 +68,9 @@ private:
     quint16 pendingRequest_ = 0;
     bool requestSent_ = false;
     bool closing_ = false;
+    bool authenticated_ = false;
+    bool profileReady_ = false;
+    QString authenticatedAccount_;
+    UserProfile profile_;
+    QByteArray chatSendBuffer_;
 };

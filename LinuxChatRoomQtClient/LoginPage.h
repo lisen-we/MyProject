@@ -12,9 +12,14 @@ namespace Ui
 
 class LoginPage final : public QWidget
 {
+    Q_OBJECT
+
 public:
     explicit LoginPage(QWidget* parent = nullptr);
     ~LoginPage() override;
+
+signals:
+    void LoginSucceeded();
 
 private:
     void HandleSignIn();

@@ -35,15 +35,27 @@
     <ClCompile Include="ServerMessage.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="ChatRoomMainWindow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="SelfInformation.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="LoginPage.h">
+    <QtMoc Include="LoginPage.h">
       <Filter>Header Files</Filter>
-    </ClInclude>
+    </QtMoc>
     <ClInclude Include="ServerMessage.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <QtMoc Include="ClientMessage.h">
+      <Filter>Header Files</Filter>
+    </QtMoc>
+    <QtMoc Include="ChatRoomMainWindow.h">
+      <Filter>Header Files</Filter>
+    </QtMoc>
+    <QtMoc Include="SelfInformation.h">
       <Filter>Header Files</Filter>
     </QtMoc>
   </ItemGroup>
@@ -51,5 +63,16 @@
     <QtUic Include="LoginPage.ui">
       <Filter>Form Files</Filter>
     </QtUic>
+    <QtUic Include="ChatRoomMainWindow.ui">
+      <Filter>Form Files</Filter>
+    </QtUic>
+  </ItemGroup>
+  <ItemGroup>
+    <QtRcc Include="ChatRoomResources.qrc">
+      <Filter>Resource Files</Filter>
+    </QtRcc>
+    <None Include="resources\default_avatar.png">
+      <Filter>Resource Files</Filter>
+    </None>
   </ItemGroup>
 </Project>

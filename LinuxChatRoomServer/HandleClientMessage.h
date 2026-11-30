@@ -95,3 +95,4 @@ bool HandleCreateUserRequest(const ParsedClientMessage& parsed);
 bool HandleLoginRequest(const ParsedClientMessage& parsed);
 bool HandleChatRequest(int clientFd, int epollFd, const ParsedClientMessage& parsed);
 bool HandleFileSendRequest(const ParsedClientMessage& parsed);
+bool HandleQueryRequest(int client_fd, const ParsedClientMessage& parsed);

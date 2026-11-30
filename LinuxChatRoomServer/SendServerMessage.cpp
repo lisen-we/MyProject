@@ -1,5 +1,5 @@
-﻿#include "ServerMessage.h"
-#include "ClientMessage.h"
+﻿#include "SendServerMessage.h"
+#include "HandleClientMessage.h"
 #include <sys/epoll.h>
 #include <arpa/inet.h>
 #include <errno.h>

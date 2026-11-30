@@ -10,8 +10,8 @@
 #include <unordered_map>
 #include <stdexcept>
 #include <iostream>
-#include "ClientMessage.h"
-#include "ServerMessage.h"
+#include "HandleClientMessage.h"
+#include "SendServerMessage.h"
 namespace
 {
     constexpr int maxClientCount = 100;

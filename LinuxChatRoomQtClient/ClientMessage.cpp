@@ -51,6 +51,16 @@ namespace
         frame.append(body);
         return frame;
     }
+
+    QByteArray WrapFrame(quint16 type, const QByteArray& body)
+    {
+        QByteArray frame;
+        QDataStream stream(&frame, QIODevice::WriteOnly);
+        stream.setByteOrder(QDataStream::BigEndian);
+        stream << static_cast<quint32>(body.size()) << quint16(1) << type;
+        frame.append(body);
+        return frame;
+    }
 }
 
 ClientConnection& ClientConnection::Instance()
@@ -62,6 +72,9 @@ ClientConnection& ClientConnection::Instance()
 ClientConnection::ClientConnection(QObject* parent)
     : QObject(parent), socket_(this), connectTimer_(this), responseTimer_(this)
 {
+    qRegisterMetaType<UserProfile>();
+    qRegisterMetaType<GroupChatMessage>();
+    socket_.setReadBufferSize(MaxMessageBodySize + 8);
     connectTimer_.setSingleShot(true);
     responseTimer_.setSingleShot(true);
     connect(&connectTimer_, &QTimer::timeout, this, [this]()
@@ -88,7 +101,7 @@ ClientConnection::ClientConnection(QObject* parent)
             return;
         const bool interrupted = IsBusy();
         connectTimer_.stop();
-        ResetRequest();
+        ResetSession();
         receiveBuffer_.clear();
         emit StateChanged();
         emit StatusMessage(interrupted
@@ -96,7 +109,15 @@ ClientConnection::ClientConnection(QObject* parent)
             : QStringLiteral("与服务器的连接已断开。"), interrupted);
     });
     connect(&socket_, &QTcpSocket::stateChanged, this,
-        [this](QAbstractSocket::SocketState) { emit StateChanged(); });
+        [this](QAbstractSocket::SocketState state)
+    {
+        if (state == QAbstractSocket::UnconnectedState)
+        {
+            authenticated_ = false;
+            profileReady_ = false;
+        }
+        emit StateChanged();
+    });
     connect(&socket_, &QTcpSocket::readyRead, this, &ClientConnection::ReadServerMessages);
     connect(&socket_, &QTcpSocket::bytesWritten, this,
         [this](qint64) { WritePendingRequest(); });
@@ -156,6 +177,62 @@ bool ClientConnection::IsBusy() const
     return pendingRequest_ != 0;
 }
 
+bool ClientConnection::IsAuthenticated() const { return authenticated_; }
+QString ClientConnection::AuthenticatedAccount() const { return authenticatedAccount_; }
+
+void ClientConnection::RequestSelfInformation()
+{
+    if (!IsConnected() || !IsAuthenticated() || IsBusy())
+    {
+        emit StatusMessage(QStringLiteral("请先登录，并等待当前请求完成。"), true);
+        return;
+    }
+    profileReady_ = false;
+    pendingRequest_ = SelfInformationRequestType;
+    pendingFrame_ = WrapFrame(SelfInformationRequestType, QByteArray());
+    requestSent_ = false;
+    emit StateChanged();
+    WritePendingRequest();
+}
+
+bool ClientConnection::SendGroupChatRequest(quint32 roomId, const QString& text)
+{
+    if (!IsConnected() || !IsAuthenticated() || !profileReady_ || IsBusy() ||
+        roomId == 0 || roomId != profile_.roomId)
+    {
+        emit StatusMessage(QStringLiteral("连接或个人资料尚未就绪，暂时无法发送。"), true);
+        return false;
+    }
+    if (text.trimmed().isEmpty())
+    {
+        emit StatusMessage(QStringLiteral("不能发送空白消息。"), true);
+        return false;
+    }
+    const QByteArray bytes = text.toUtf8();
+    const int notificationOverhead = 12 + profile_.account.toUtf8().size() +
+        profile_.nickname.toUtf8().size();
+    if (bytes.size() > static_cast<int>(MaxMessageBodySize) - notificationOverhead)
+    {
+        emit StatusMessage(QStringLiteral("消息太长，加入发送者信息后不能超过 256 KiB。"), true);
+        return false;
+    }
+    QByteArray body;
+    QDataStream stream(&body, QIODevice::WriteOnly);
+    stream.setByteOrder(QDataStream::BigEndian);
+    stream << roomId << static_cast<quint32>(bytes.size());
+    body.append(bytes);
+    const QByteArray frame = WrapFrame(GroupChatRequestType, body);
+    constexpr qint64 maxQueuedBytes = 4 * 1024 * 1024;
+    if (socket_.bytesToWrite() + chatSendBuffer_.size() + frame.size() > maxQueuedBytes)
+    {
+        emit StatusMessage(QStringLiteral("待发送消息较多，请稍后再试。"), true);
+        return false;
+    }
+    chatSendBuffer_.append(frame);
+    WritePendingRequest();
+    return IsConnected() && IsAuthenticated();
+}
+
 void ClientConnection::ConnectToServer()
 {
     if (IsConnected() || IsConnecting())
@@ -176,11 +253,21 @@ void ClientConnection::ResetRequest()
     password_.clear();
 }
 
+void ClientConnection::ResetSession()
+{
+    ResetRequest();
+    authenticated_ = false;
+    authenticatedAccount_.clear();
+    profileReady_ = false;
+    profile_ = UserProfile();
+    chatSendBuffer_.clear();
+}
+
 void ClientConnection::DisconnectFromServer()
 {
     closing_ = true;
     connectTimer_.stop();
-    ResetRequest();
+    ResetSession();
     socket_.abort();
     receiveBuffer_.clear();
     closing_ = false;
@@ -192,7 +279,7 @@ void ClientConnection::FailConnection(const QString& message)
 {
     closing_ = true;
     connectTimer_.stop();
-    ResetRequest();
+    ResetSession();
     socket_.abort();
     receiveBuffer_.clear();
     closing_ = false;
@@ -216,6 +303,12 @@ void ClientConnection::SendRequest(quint16 requestType)
         return;
     }
     pendingFrame_ = BuildRequest(requestType, account_, password_, nickname_);
+    if (requestType == LoginRequestType)
+    {
+        authenticated_ = false;
+        authenticatedAccount_.clear();
+        profileReady_ = false;
+    }
     password_.clear();
     pendingRequest_ = requestType;
     requestSent_ = false;
@@ -228,23 +321,38 @@ void ClientConnection::SendRequest(quint16 requestType)
 
 void ClientConnection::WritePendingRequest()
 {
-    if (!IsConnected() || !IsBusy() || requestSent_)
+    if (!IsConnected())
         return;
-    if (!responseTimer_.isActive())
-        responseTimer_.start(10000);
-    const qint64 accepted = socket_.write(pendingFrame_);
-    if (accepted < 0)
+    // Finish queued chat bytes before starting a control frame; never interleave frames.
+    if (!chatSendBuffer_.isEmpty())
     {
-        FailConnection(QStringLiteral("请求发送失败：%1").arg(socket_.errorString()));
-        return;
+        const qint64 accepted = socket_.write(chatSendBuffer_);
+        if (accepted < 0)
+        {
+            FailConnection(QStringLiteral("消息发送失败：%1").arg(socket_.errorString()));
+            return;
+        }
+        chatSendBuffer_.remove(0, static_cast<int>(accepted));
+        if (!chatSendBuffer_.isEmpty()) return;
     }
-    pendingFrame_.remove(0, static_cast<int>(accepted));
-    if (pendingFrame_.isEmpty())
+    if (IsBusy() && !requestSent_)
     {
+        if (!responseTimer_.isActive())
+            responseTimer_.start(10000);
+        const qint64 accepted = socket_.write(pendingFrame_);
+        if (accepted < 0)
+        {
+            FailConnection(QStringLiteral("请求发送失败：%1").arg(socket_.errorString()));
+            return;
+        }
+        pendingFrame_.remove(0, static_cast<int>(accepted));
+        if (!pendingFrame_.isEmpty()) return;
         requestSent_ = true;
-        emit StatusMessage(pendingRequest_ == CreateUserRequestType
-            ? QStringLiteral("注册请求已发送，正在等待服务器响应…")
-            : QStringLiteral("登录请求已发送，正在等待服务器响应…"), false);
+        emit StatusMessage(pendingRequest_ == SelfInformationRequestType
+            ? QStringLiteral("正在获取个人资料…")
+            : pendingRequest_ == CreateUserRequestType
+                ? QStringLiteral("注册请求已发送，正在等待服务器响应…")
+                : QStringLiteral("登录请求已发送，正在等待服务器响应…"), false);
     }
 }
 
@@ -263,15 +371,48 @@ void ClientConnection::ReadServerMessages()
             FailConnection(error);
             return;
         }
+        if (response.type == GroupChatNotificationType)
+        {
+            if (!IsAuthenticated())
+            {
+                FailConnection(QStringLiteral("尚未登录，却收到了群聊通知。"));
+                return;
+            }
+            emit GroupChatReceived(response.groupChat);
+            continue;
+        }
         if (!requestSent_ || response.type != (pendingRequest_ | 0x8000))
         {
             FailConnection(QStringLiteral("收到了与当前请求不匹配的服务器响应。"));
             return;
         }
         const quint16 completedRequest = pendingRequest_;
+        if (completedRequest == SelfInformationRequestType && response.succeeded &&
+            response.profile.account != authenticatedAccount_)
+        {
+            FailConnection(QStringLiteral("服务器返回的个人资料与登录账号不一致。"));
+            return;
+        }
         ResetRequest();
+        if (completedRequest == LoginRequestType)
+        {
+            authenticated_ = response.succeeded;
+            authenticatedAccount_ = response.succeeded ? account_ : QString();
+        }
+        else if (completedRequest == SelfInformationRequestType)
+        {
+            profileReady_ = response.succeeded;
+            if (response.succeeded)
+            {
+                profile_ = response.profile;
+                emit SelfInformationReceived(profile_);
+            }
+        }
         emit StateChanged();
-        emit StatusMessage(completedRequest == CreateUserRequestType
+        emit StatusMessage(completedRequest == SelfInformationRequestType
+            ? (response.succeeded ? QStringLiteral("个人资料已加载，可以开始聊天。")
+                                  : QStringLiteral("个人资料查询失败，请重试。"))
+            : completedRequest == CreateUserRequestType
             ? HandleCreateUserResponse(response.succeeded)
             : HandleLoginResponse(response.succeeded), !response.succeeded);
         emit RequestFinished(completedRequest, response.succeeded);

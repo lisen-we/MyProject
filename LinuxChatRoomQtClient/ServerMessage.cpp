@@ -1,6 +1,69 @@
 #include "ServerMessage.h"
 
 #include <QtCore/QtEndian>
+#include <QtCore/QTextCodec>
+
+namespace
+{
+    class BodyReader
+    {
+    public:
+        BodyReader(const char* bytes, int size) : bytes_(bytes), size_(size) {}
+
+        bool Read16(quint16& value)
+        {
+            if (size_ - offset_ < 2) return false;
+            value = qFromBigEndian<quint16>(reinterpret_cast<const uchar*>(bytes_ + offset_));
+            offset_ += 2;
+            return true;
+        }
+
+        bool Read32(quint32& value)
+        {
+            if (size_ - offset_ < 4) return false;
+            value = qFromBigEndian<quint32>(reinterpret_cast<const uchar*>(bytes_ + offset_));
+            offset_ += 4;
+            return true;
+        }
+
+        bool ReadText(QString& value, quint32 length, quint32 maximum)
+        {
+            if (length == 0 || length > maximum || length > static_cast<quint32>(size_ - offset_))
+                return false;
+            QTextCodec::ConverterState state;
+            value = QTextCodec::codecForName("UTF-8")->toUnicode(
+                bytes_ + offset_, static_cast<int>(length), &state);
+            offset_ += static_cast<int>(length);
+            return !value.isEmpty() && state.invalidChars == 0 && state.remainingChars == 0;
+        }
+
+        bool ReadShortText(QString& value, quint16 maximum)
+        {
+            quint16 length = 0;
+            return Read16(length) && ReadText(value, length, maximum);
+        }
+
+        bool AtEnd() const { return offset_ == size_; }
+
+    private:
+        const char* bytes_;
+        int size_;
+        int offset_ = 0;
+    };
+
+    bool ValidAccount(const QString& account)
+    {
+        if (account.isEmpty() || account.size() > 64) return false;
+        for (QChar ch : account)
+        {
+            const ushort c = ch.unicode();
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-'))
+                return false;
+        }
+        return true;
+    }
+}
 
 ResponseReadResult TakeServerResponse(QByteArray& buffer,
     ServerResponse& response, QString& error)
@@ -13,23 +76,57 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
     const quint32 bodySize = qFromBigEndian<quint32>(bytes);
     const quint16 version = qFromBigEndian<quint16>(bytes + 4);
     const quint16 type = qFromBigEndian<quint16>(bytes + 6);
-    if (version != 1 || bodySize != 1 ||
-        (type != CreateUserResponseType && type != LoginResponseType))
+    const bool authResponse = type == CreateUserResponseType || type == LoginResponseType;
+    if (version != 1 || bodySize > MaxMessageBodySize ||
+        (authResponse && bodySize != 1) ||
+        (type == SelfInformationResponseType && bodySize < 1) ||
+        (type == GroupChatNotificationType && bodySize < 12) ||
+        (!authResponse && type != SelfInformationResponseType && type != GroupChatNotificationType))
     {
         error = QStringLiteral("服务器响应的版本、类型或长度不符合当前协议。");
         return ResponseReadResult::Invalid;
     }
-    if (buffer.size() < headerSize + 1)
+    const int frameSize = headerSize + static_cast<int>(bodySize);
+    if (buffer.size() < frameSize)
         return ResponseReadResult::Incomplete;
-    const unsigned char result = static_cast<unsigned char>(buffer.at(headerSize));
-    if (result > 1)
+
+    ServerResponse parsed;
+    parsed.type = type;
+    bool valid = true;
+    const char* body = buffer.constData() + headerSize;
+    if (type == GroupChatNotificationType)
     {
-        error = QStringLiteral("服务器响应包含无效的结果状态。");
+        BodyReader reader(body, static_cast<int>(bodySize));
+        quint32 textLength = 0;
+        valid = reader.Read32(parsed.groupChat.roomId) && parsed.groupChat.roomId != 0 &&
+            reader.ReadShortText(parsed.groupChat.senderAccount, 64) &&
+            ValidAccount(parsed.groupChat.senderAccount) &&
+            reader.ReadShortText(parsed.groupChat.senderNickname, 128) &&
+            reader.Read32(textLength) &&
+            reader.ReadText(parsed.groupChat.text, textLength, MaxMessageBodySize) && reader.AtEnd();
+    }
+    else
+    {
+        const unsigned char result = static_cast<unsigned char>(body[0]);
+        parsed.succeeded = result == 1;
+        valid = result <= 1;
+        if (type == SelfInformationResponseType && parsed.succeeded)
+        {
+            BodyReader reader(body + 1, static_cast<int>(bodySize) - 1);
+            valid = reader.Read32(parsed.profile.roomId) && parsed.profile.roomId != 0 &&
+                reader.ReadShortText(parsed.profile.account, 64) && ValidAccount(parsed.profile.account) &&
+                reader.ReadShortText(parsed.profile.nickname, 128) && reader.AtEnd();
+        }
+        else
+            valid = valid && bodySize == 1;
+    }
+    if (!valid)
+    {
+        error = QStringLiteral("服务器消息的字段、长度或 UTF-8 编码无效。");
         return ResponseReadResult::Invalid;
     }
-    response.type = type;
-    response.succeeded = result == 1;
-    buffer.remove(0, headerSize + 1);
+    response = parsed;
+    buffer.remove(0, frameSize);
     return ResponseReadResult::Complete;
 }
 
