@@ -86,6 +86,7 @@ struct clientSession
     bool loggedIn = false;
     std::uint32_t roomId = 0; // 0 表示未加入聊天室。
     std::string account;      // 用户的账号
+    std::string nickname;     // 当前会话中缓存的昵称。
 	std::string receiveBuffer;
     std::string sendBuffer; // 尚未全部发送的数据。
     std::size_t sendOffset = 0;

@@ -123,6 +123,7 @@ namespace
                                         session.loggedIn = loggedIn;
                                         session.account = loggedIn ? parsed.login.account : std::string();
                                         session.roomId = loggedIn ? DefaultChatRoomId : 0;
+                                        session.nickname.clear();
                                         if (!SendUserLoginResponse(ready_fd, epfd, loggedIn))
                                             throw std::runtime_error("Failed to send login response");
                                         break;

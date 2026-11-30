@@ -69,9 +69,9 @@ bool FlushClientSendBuffer(int clientFd, int epollFd)
     return epoll_ctl(epollFd, EPOLL_CTL_MOD, clientFd, &event) == 0;
 }
 
-// 群聊通知正文：房间 ID、账号长度、账号、文本长度、文本。
+// 群聊通知正文：房间 ID、账号长度、账号、昵称长度、昵称、文本长度、文本。
 bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
-    const std::string& account, const std::string& text)
+    const std::string& account, const std::string& nickname, const std::string& text)
 {
     std::vector<unsigned char> frame;
     auto put16 = [&](std::uint16_t n) { frame.push_back(n >> 8); frame.push_back(n & 0xff); };
@@ -79,12 +79,14 @@ bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
         frame.push_back(n >> 24); frame.push_back((n >> 16) & 0xff);
         frame.push_back((n >> 8) & 0xff); frame.push_back(n & 0xff);
     };
-    put32(static_cast<std::uint32_t>(4 + 2 + account.size() + 4 + text.size()));
+    put32(static_cast<std::uint32_t>(4 + 2 + account.size() + 2 + nickname.size() + 4 + text.size()));
     put16(1);
     put16(0x8002);
     put32(roomId);
     put16(static_cast<std::uint16_t>(account.size()));
     frame.insert(frame.end(), account.begin(), account.end());
+    put16(static_cast<std::uint16_t>(nickname.size()));
+    frame.insert(frame.end(), nickname.begin(), nickname.end());
     put32(static_cast<std::uint32_t>(text.size()));
     frame.insert(frame.end(), text.begin(), text.end());
     return QueueClientFrame(clientFd, epollFd,

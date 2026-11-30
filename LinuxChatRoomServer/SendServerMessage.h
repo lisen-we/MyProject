@@ -7,4 +7,4 @@ bool SendSelfInformationResponse(int clientFd, int epollFd, bool succeeded, cons
 #include <string>
 bool FlushClientSendBuffer(int clientFd, int epollFd);
 bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
-    const std::string& account, const std::string& text);
+    const std::string& account, const std::string& nickname, const std::string& text);

@@ -215,43 +215,52 @@ bool ProcessClientMessage(int client_fd)
     buffer.erase(0, frameSize);
     return true;
 }
+namespace
+{
+    bool LoadUserProfile(int client_fd, UserProfile& profile)
+    {
+        const auto it = sessions.find(client_fd);
+        if (it == sessions.end() || !it->second.loggedIn || it->second.roomId == 0 ||
+            it->second.account.empty() || it->second.account.size() > 64)
+            return false;
+        for (unsigned char ch : it->second.account)
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
+                return false;
+
+        timeval timeout{1, 0};
+        std::unique_ptr<redisContext, decltype(&redisFree)> context(
+            redisConnectWithTimeout("127.0.0.1", 6379, timeout), &redisFree);
+        if (!context || context->err || redisSetTimeout(context.get(), timeout) != REDIS_OK)
+            return false;
+
+        const std::string key = "user:" + it->second.account;
+        std::unique_ptr<redisReply, decltype(&freeReplyObject)> reply(
+            static_cast<redisReply*>(redisCommand(context.get(),
+                "HGET %b nickname", key.data(), key.size())), &freeReplyObject);
+        if (!reply || reply->type != REDIS_REPLY_STRING || !reply->str ||
+            reply->len == 0 || reply->len > 128)
+            return false;
+
+        const std::string nickname(reply->str, reply->len);
+        if (!IsValidUtf8(nickname))
+            return false;
+
+        profile.roomId = it->second.roomId;
+        profile.account = it->second.account;
+        profile.nickname = nickname;
+        return true;
+    }
+}
+
 bool HandleQueryRequest(int client_fd, const ParsedClientMessage& parsed, UserProfile& profile)
 {
     profile = UserProfile{};
     if (parsed.header.type != ClientCommandType::SelfInformationRequest ||
-        parsed.header.bodyLength != 0)
+        parsed.header.bodyLength != 0 || !LoadUserProfile(client_fd, profile))
         return false;
 
-    const auto it = sessions.find(client_fd);
-    if (it == sessions.end() || !it->second.loggedIn || it->second.roomId == 0 ||
-        it->second.account.empty() || it->second.account.size() > 64)
-        return false;
-    for (unsigned char ch : it->second.account)
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-              (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
-            return false;
-
-    timeval timeout{1, 0};
-    std::unique_ptr<redisContext, decltype(&redisFree)> context(
-        redisConnectWithTimeout("127.0.0.1", 6379, timeout), &redisFree);
-    if (!context || context->err || redisSetTimeout(context.get(), timeout) != REDIS_OK)
-        return false;
-
-    const std::string key = "user:" + it->second.account;
-    std::unique_ptr<redisReply, decltype(&freeReplyObject)> reply(
-        static_cast<redisReply*>(redisCommand(context.get(),
-            "HGET %b nickname", key.data(), key.size())), &freeReplyObject);
-    if (!reply || reply->type != REDIS_REPLY_STRING || !reply->str ||
-        reply->len == 0 || reply->len > 128)
-        return false;
-
-    const std::string nickname(reply->str, reply->len);
-    if (!IsValidUtf8(nickname))
-        return false;
-
-    profile.roomId = it->second.roomId;
-    profile.account = it->second.account;
-    profile.nickname = nickname;
+    sessions.at(client_fd).nickname = profile.nickname;
     return true;
 }
 
@@ -296,8 +305,18 @@ bool HandleChatRequest(int clientFd, int epollFd, const ParsedClientMessage& par
     const auto sender = sessions.find(clientFd);
     if (sender == sessions.end() || !sender->second.loggedIn ||
         sender->second.roomId != DefaultChatRoomId ||
-        parsed.groupChat.roomId != sender->second.roomId || parsed.groupChat.text.empty() ||
-        parsed.groupChat.text.size() > MaxClientMessageBodySize - 10 - sender->second.account.size())
+        parsed.groupChat.roomId != sender->second.roomId || parsed.groupChat.text.empty())
+        return false;
+
+    if (sender->second.nickname.empty())
+    {
+        UserProfile profile;
+        if (!LoadUserProfile(clientFd, profile))
+            return false;
+        sender->second.nickname = profile.nickname;
+    }
+    if (parsed.groupChat.text.size() > MaxClientMessageBodySize - 12 -
+        sender->second.account.size() - sender->second.nickname.size())
         return false;
 
     // 连接故障或发送队列超限时清理对应客户端。
@@ -308,7 +327,7 @@ bool HandleChatRequest(int clientFd, int epollFd, const ParsedClientMessage& par
             entry.second.roomId != sender->second.roomId)
             continue;
         if (!SendGroupChatMessage(entry.first, epollFd, sender->second.roomId,
-                                  sender->second.account, parsed.groupChat.text))
+                                  sender->second.account, sender->second.nickname, parsed.groupChat.text))
             failedClients.push_back(entry.first);
     }
     //关闭发送信息失败的socket连接
