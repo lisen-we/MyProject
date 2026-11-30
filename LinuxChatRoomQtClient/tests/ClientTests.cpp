@@ -1,7 +1,7 @@
-#include "ClientMessage.h"
+#include "SendClientMessage.h"
 #include "ChatRoomMainWindow.h"
 #include "LoginPage.h"
-#include "ServerMessage.h"
+#include "HandleServerMessage.h"
 #include "SelfInformation.h"
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QScopedPointer>

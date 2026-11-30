@@ -1,5 +1,5 @@
 ﻿#include "HandleClientMessage.h"
-#include "ServerMessage.h"
+#include "SendServerMessage.h"
 #include <sys/epoll.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <utility>
+#include <memory>
 #include <hiredis/hiredis.h>
 #include <sodium.h>
 
@@ -39,6 +40,55 @@ namespace
             value = static_cast<Integer>((value << 8) |
                 static_cast<unsigned char>(bytes[i]));
         return value;
+    }
+
+    bool IsValidUtf8(const std::string& text)
+    {
+        std::size_t i = 0;
+        while (i < text.size())
+        {
+            const unsigned char first = static_cast<unsigned char>(text[i++]);
+            if (first <= 0x7f)
+                continue;
+
+            std::uint32_t codePoint = 0;
+            std::size_t continuationCount = 0;
+            std::uint32_t minimum = 0;
+            if (first >= 0xc2 && first <= 0xdf)
+            {
+                codePoint = first & 0x1f;
+                continuationCount = 1;
+                minimum = 0x80;
+            }
+            else if (first >= 0xe0 && first <= 0xef)
+            {
+                codePoint = first & 0x0f;
+                continuationCount = 2;
+                minimum = 0x800;
+            }
+            else if (first >= 0xf0 && first <= 0xf4)
+            {
+                codePoint = first & 0x07;
+                continuationCount = 3;
+                minimum = 0x10000;
+            }
+            else
+                return false;
+
+            if (continuationCount > text.size() - i)
+                return false;
+            for (std::size_t j = 0; j < continuationCount; ++j)
+            {
+                const unsigned char next = static_cast<unsigned char>(text[i++]);
+                if ((next & 0xc0) != 0x80)
+                    return false;
+                codePoint = (codePoint << 6) | (next & 0x3f);
+            }
+            if (codePoint < minimum || codePoint > 0x10ffff ||
+                (codePoint >= 0xd800 && codePoint <= 0xdfff))
+                return false;
+        }
+        return true;
     }
 }
 
@@ -81,6 +131,10 @@ bool ProcessClientMessage(int client_fd)
     case ClientCommandType::FileChunk:
         if (bodySize < 16 || bodySize - 16 > MaxFileChunkDataSize)
             throw std::runtime_error("Invalid file chunk size");
+        break;
+    case ClientCommandType::SelfInformationRequest:
+        if (bodySize != 0)
+            throw std::runtime_error("Invalid self information request size");
         break;
     default:
         throw std::runtime_error("Unknown command type");
@@ -149,6 +203,8 @@ bool ProcessClientMessage(int client_fd)
         parsed.fileChunk.offset = ReadBigEndian<std::uint64_t>(body + 8);
         parsed.fileChunk.data.assign(body + 16, body + bodySize);
         break;
+    case ClientCommandType::SelfInformationRequest:
+        break;
     default:
         throw std::runtime_error("Unknown command type");
     }
@@ -159,6 +215,46 @@ bool ProcessClientMessage(int client_fd)
     buffer.erase(0, frameSize);
     return true;
 }
+bool HandleQueryRequest(int client_fd, const ParsedClientMessage& parsed, UserProfile& profile)
+{
+    profile = UserProfile{};
+    if (parsed.header.type != ClientCommandType::SelfInformationRequest ||
+        parsed.header.bodyLength != 0)
+        return false;
+
+    const auto it = sessions.find(client_fd);
+    if (it == sessions.end() || !it->second.loggedIn || it->second.roomId == 0 ||
+        it->second.account.empty() || it->second.account.size() > 64)
+        return false;
+    for (unsigned char ch : it->second.account)
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
+            return false;
+
+    timeval timeout{1, 0};
+    std::unique_ptr<redisContext, decltype(&redisFree)> context(
+        redisConnectWithTimeout("127.0.0.1", 6379, timeout), &redisFree);
+    if (!context || context->err || redisSetTimeout(context.get(), timeout) != REDIS_OK)
+        return false;
+
+    const std::string key = "user:" + it->second.account;
+    std::unique_ptr<redisReply, decltype(&freeReplyObject)> reply(
+        static_cast<redisReply*>(redisCommand(context.get(),
+            "HGET %b nickname", key.data(), key.size())), &freeReplyObject);
+    if (!reply || reply->type != REDIS_REPLY_STRING || !reply->str ||
+        reply->len == 0 || reply->len > 128)
+        return false;
+
+    const std::string nickname(reply->str, reply->len);
+    if (!IsValidUtf8(nickname))
+        return false;
+
+    profile.roomId = it->second.roomId;
+    profile.account = it->second.account;
+    profile.nickname = nickname;
+    return true;
+}
+
 bool HandleLoginRequest(const ParsedClientMessage& parsed)
 {
     const auto& user = parsed.login;

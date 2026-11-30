@@ -76,12 +76,12 @@
   <PropertyGroup Label="UserMacros" />
   <ItemGroup>
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="ClientMessage.cpp" />
-    <ClCompile Include="ServerMessage.cpp" />
+    <ClCompile Include="HandleClientMessage.cpp" />
+    <ClCompile Include="SendServerMessage.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="ClientMessage.h" />
-    <ClInclude Include="ServerMessage.h" />
+    <ClInclude Include="HandleClientMessage.h" />
+    <ClInclude Include="SendServerMessage.h" />
   </ItemGroup>
   <ItemDefinitionGroup>
     <Link>

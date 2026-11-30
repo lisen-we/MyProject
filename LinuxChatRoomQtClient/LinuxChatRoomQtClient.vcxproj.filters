@@ -29,10 +29,10 @@
     <ClCompile Include="LoginPage.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="ClientMessage.cpp">
+    <ClCompile Include="SendClientMessage.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="ServerMessage.cpp">
+    <ClCompile Include="HandleServerMessage.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="ChatRoomMainWindow.cpp">
@@ -46,10 +46,10 @@
     <QtMoc Include="LoginPage.h">
       <Filter>Header Files</Filter>
     </QtMoc>
-    <ClInclude Include="ServerMessage.h">
+    <ClInclude Include="HandleServerMessage.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <QtMoc Include="ClientMessage.h">
+    <QtMoc Include="SendClientMessage.h">
       <Filter>Header Files</Filter>
     </QtMoc>
     <QtMoc Include="ChatRoomMainWindow.h">

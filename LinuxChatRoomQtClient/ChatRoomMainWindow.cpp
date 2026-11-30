@@ -1,6 +1,6 @@
 #include "ChatRoomMainWindow.h"
 
-#include "ClientMessage.h"
+#include "SendClientMessage.h"
 #include "SelfInformation.h"
 #include "ui_ChatRoomMainWindow.h"
 #include <QtCore/QTimer>

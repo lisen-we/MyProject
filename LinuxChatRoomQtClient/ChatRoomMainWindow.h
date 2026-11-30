@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ServerMessage.h"
+#include "HandleServerMessage.h"
 #include <QtCore/QVector>
 #include <QtWidgets/QMainWindow>
 #include <memory>

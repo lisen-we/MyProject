@@ -1,6 +1,6 @@
-#include "ClientMessage.h"
+#include "SendClientMessage.h"
 
-#include "ServerMessage.h"
+#include "HandleServerMessage.h"
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDataStream>
 
@@ -353,69 +353,6 @@ void ClientConnection::WritePendingRequest()
             : pendingRequest_ == CreateUserRequestType
                 ? QStringLiteral("注册请求已发送，正在等待服务器响应…")
                 : QStringLiteral("登录请求已发送，正在等待服务器响应…"), false);
-    }
-}
-
-void ClientConnection::ReadServerMessages()
-{
-    receiveBuffer_.append(socket_.readAll());
-    while (!receiveBuffer_.isEmpty())
-    {
-        ServerResponse response;
-        QString error;
-        const ResponseReadResult result = TakeServerResponse(receiveBuffer_, response, error);
-        if (result == ResponseReadResult::Incomplete)
-            return;
-        if (result == ResponseReadResult::Invalid)
-        {
-            FailConnection(error);
-            return;
-        }
-        if (response.type == GroupChatNotificationType)
-        {
-            if (!IsAuthenticated())
-            {
-                FailConnection(QStringLiteral("尚未登录，却收到了群聊通知。"));
-                return;
-            }
-            emit GroupChatReceived(response.groupChat);
-            continue;
-        }
-        if (!requestSent_ || response.type != (pendingRequest_ | 0x8000))
-        {
-            FailConnection(QStringLiteral("收到了与当前请求不匹配的服务器响应。"));
-            return;
-        }
-        const quint16 completedRequest = pendingRequest_;
-        if (completedRequest == SelfInformationRequestType && response.succeeded &&
-            response.profile.account != authenticatedAccount_)
-        {
-            FailConnection(QStringLiteral("服务器返回的个人资料与登录账号不一致。"));
-            return;
-        }
-        ResetRequest();
-        if (completedRequest == LoginRequestType)
-        {
-            authenticated_ = response.succeeded;
-            authenticatedAccount_ = response.succeeded ? account_ : QString();
-        }
-        else if (completedRequest == SelfInformationRequestType)
-        {
-            profileReady_ = response.succeeded;
-            if (response.succeeded)
-            {
-                profile_ = response.profile;
-                emit SelfInformationReceived(profile_);
-            }
-        }
-        emit StateChanged();
-        emit StatusMessage(completedRequest == SelfInformationRequestType
-            ? (response.succeeded ? QStringLiteral("个人资料已加载，可以开始聊天。")
-                                  : QStringLiteral("个人资料查询失败，请重试。"))
-            : completedRequest == CreateUserRequestType
-            ? HandleCreateUserResponse(response.succeeded)
-            : HandleLoginResponse(response.succeeded), !response.succeeded);
-        emit RequestFinished(completedRequest, response.succeeded);
     }
 }
 

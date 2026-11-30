@@ -246,15 +246,15 @@
     <ClCompile Include="SelfInformation.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="LoginPage.cpp" />
-    <ClCompile Include="ClientMessage.cpp" />
-    <ClCompile Include="ServerMessage.cpp" />
+    <ClCompile Include="SendClientMessage.cpp" />
+    <ClCompile Include="HandleServerMessage.cpp" />
   </ItemGroup>
   <ItemGroup>
     <QtMoc Include="ChatRoomMainWindow.h" />
     <QtMoc Include="SelfInformation.h" />
     <QtMoc Include="LoginPage.h" />
-    <ClInclude Include="ServerMessage.h" />
-    <QtMoc Include="ClientMessage.h" />
+    <ClInclude Include="HandleServerMessage.h" />
+    <QtMoc Include="SendClientMessage.h" />
   </ItemGroup>
   <ItemGroup>
     <QtUic Include="LoginPage.ui" />

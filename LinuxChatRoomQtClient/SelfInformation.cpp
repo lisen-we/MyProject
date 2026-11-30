@@ -1,6 +1,6 @@
 #include "SelfInformation.h"
 
-#include "ClientMessage.h"
+#include "SendClientMessage.h"
 #include <QtCore/QCoreApplication>
 
 SelfInformation& SelfInformation::Instance()

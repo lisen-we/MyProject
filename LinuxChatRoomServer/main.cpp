@@ -133,6 +133,14 @@ namespace
                                             std::cout << "Invalid chat request from fd = " << ready_fd << std::endl;
                                         break;
                                     }
+                                    case ClientCommandType::SelfInformationRequest:
+                                    {
+                                        UserProfile profile;
+                                        const bool succeeded = HandleQueryRequest(ready_fd, parsed, profile);
+                                        if (!SendSelfInformationResponse(ready_fd, epfd, succeeded, profile))
+                                            throw std::runtime_error("Failed to send self information response");
+                                        break;
+                                    }
                                     case ClientCommandType::FileChunk:
                                     {
                                         break;

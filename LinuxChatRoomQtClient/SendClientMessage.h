@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ServerMessage.h"
+#include "HandleServerMessage.h"
 #include <QtCore/QByteArray>
 #include <QtCore/QObject>
 #include <QtCore/QString>

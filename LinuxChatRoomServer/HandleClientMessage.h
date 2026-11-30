@@ -11,7 +11,8 @@ enum class ClientCommandType : std::uint16_t
     LoginRequest = 1,
     GroupChatRequest = 2,
     FileChunk = 3,
-    CreateUserRequest = 4
+    CreateUserRequest = 4,
+    SelfInformationRequest = 5
 };
 
 constexpr std::uint16_t ClientProtocolVersion = 1;
@@ -73,6 +74,13 @@ struct ParsedClientMessage
     FileChunkBody fileChunk;
 };
 
+struct UserProfile
+{
+    std::uint32_t roomId = 0;
+    std::string account;
+    std::string nickname;
+};
+
 struct clientSession
 {
     bool loggedIn = false;
@@ -95,4 +103,4 @@ bool HandleCreateUserRequest(const ParsedClientMessage& parsed);
 bool HandleLoginRequest(const ParsedClientMessage& parsed);
 bool HandleChatRequest(int clientFd, int epollFd, const ParsedClientMessage& parsed);
 bool HandleFileSendRequest(const ParsedClientMessage& parsed);
-bool HandleQueryRequest(int client_fd, const ParsedClientMessage& parsed);
+bool HandleQueryRequest(int client_fd, const ParsedClientMessage& parsed, UserProfile& profile);

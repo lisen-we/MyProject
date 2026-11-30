@@ -110,3 +110,30 @@ bool SendUserLoginResponse(int clientFd, int epollFd, bool loggedIn)
     return QueueClientFrame(clientFd, epollFd,
         reinterpret_cast<const char*>(frame), sizeof(frame));
 }
+
+bool SendSelfInformationResponse(int clientFd, int epollFd, bool succeeded, const UserProfile& profile)
+{
+    std::vector<unsigned char> frame;
+    auto put16 = [&](std::uint16_t n) { frame.push_back(n >> 8); frame.push_back(n & 0xff); };
+    auto put32 = [&](std::uint32_t n) {
+        frame.push_back(n >> 24); frame.push_back((n >> 16) & 0xff);
+        frame.push_back((n >> 8) & 0xff); frame.push_back(n & 0xff);
+    };
+    const std::uint32_t bodySize = succeeded
+        ? static_cast<std::uint32_t>(1 + 4 + 2 + profile.account.size() + 2 + profile.nickname.size())
+        : 1;
+    put32(bodySize);
+    put16(ClientProtocolVersion);
+    put16(0x8005);
+    frame.push_back(succeeded ? 1 : 0);
+    if (succeeded)
+    {
+        put32(profile.roomId);
+        put16(static_cast<std::uint16_t>(profile.account.size()));
+        frame.insert(frame.end(), profile.account.begin(), profile.account.end());
+        put16(static_cast<std::uint16_t>(profile.nickname.size()));
+        frame.insert(frame.end(), profile.nickname.begin(), profile.nickname.end());
+    }
+    return QueueClientFrame(clientFd, epollFd,
+        reinterpret_cast<const char*>(frame.data()), frame.size());
+}

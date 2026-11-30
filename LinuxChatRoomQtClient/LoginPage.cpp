@@ -1,6 +1,6 @@
 #include "LoginPage.h"
 
-#include "ClientMessage.h"
+#include "SendClientMessage.h"
 #include "ui_LoginPage.h"
 
 LoginPage::LoginPage(QWidget* parent)
