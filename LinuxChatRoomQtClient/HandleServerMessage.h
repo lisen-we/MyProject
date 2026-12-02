@@ -4,10 +4,16 @@
 #include <QtCore/QByteArray>
 #include <QtCore/QString>
 
-constexpr quint16 LoginResponseType = 0x8001;
-constexpr quint16 GroupChatNotificationType = 0x8002;
-constexpr quint16 CreateUserResponseType = 0x8004;
-constexpr quint16 SelfInformationResponseType = 0x8005;
+constexpr quint16 MessageProtocolVersion = 2;
+constexpr quint16 LoginMessageType = 0x0001;
+constexpr quint16 GroupChatMessageType = 0x0002;
+constexpr quint16 FileChunkMessageType = 0x0003;
+constexpr quint16 CreateUserMessageType = 0x0004;
+constexpr quint16 SelfInformationMessageType = 0x0005;
+constexpr quint16 LoginResponseType = LoginMessageType;
+constexpr quint16 GroupChatNotificationType = GroupChatMessageType;
+constexpr quint16 CreateUserResponseType = CreateUserMessageType;
+constexpr quint16 SelfInformationResponseType = SelfInformationMessageType;
 constexpr quint32 MaxMessageBodySize = 256u * 1024u;
 
 struct GroupChatMessage
@@ -34,10 +40,6 @@ enum class ResponseReadResult
     Invalid
 };
 
-// Consume one complete frame and leave any following frames in the buffer.
-// All integers are big endian; string lengths count UTF-8 bytes.
-// 0x8005: result:u8; on success, room:u32, account:u16+bytes, nickname:u16+bytes.
-// 0x8002: room:u32, account:u16+bytes, nickname:u16+bytes, text:u32+bytes.
 ResponseReadResult TakeServerResponse(QByteArray& buffer,
     ServerResponse& response, QString& error);
 QString HandleCreateUserResponse(bool succeeded);

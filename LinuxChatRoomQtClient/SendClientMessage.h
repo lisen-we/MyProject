@@ -7,10 +7,10 @@
 #include <QtCore/QTimer>
 #include <QtNetwork/QTcpSocket>
 
-constexpr quint16 LoginRequestType = 1;
-constexpr quint16 CreateUserRequestType = 4;
-constexpr quint16 SelfInformationRequestType = 5;
-constexpr quint16 GroupChatRequestType = 2;
+constexpr quint16 LoginRequestType = LoginMessageType;
+constexpr quint16 CreateUserRequestType = CreateUserMessageType;
+constexpr quint16 SelfInformationRequestType = SelfInformationMessageType;
+constexpr quint16 GroupChatRequestType = GroupChatMessageType;
 
 // These entry points use the input stored in the application's TCP connection.
 void SendCreateUserRequest();

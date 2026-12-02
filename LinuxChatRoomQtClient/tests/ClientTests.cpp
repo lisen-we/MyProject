@@ -53,7 +53,7 @@ namespace
     {
         QByteArray result;
         Put32(result, static_cast<quint32>(body.size()));
-        Put16(result, 1);
+        Put16(result, MessageProtocolVersion);
         Put16(result, type);
         return result + body;
     }
@@ -65,7 +65,7 @@ namespace
         Put32(body, room);
         PutText(body, account);
         PutText(body, nickname);
-        return Frame(0x8005, body);
+        return Frame(SelfInformationMessageType, body);
     }
 
     QByteArray ChatFrame(const QString& text, quint32 room = 1,
@@ -77,7 +77,7 @@ namespace
         PutText(body, nickname);
         Put32(body, static_cast<quint32>(text.toUtf8().size()));
         body.append(text.toUtf8());
-        return Frame(0x8002, body);
+        return Frame(GroupChatMessageType, body);
     }
 
     class MockServer
@@ -106,16 +106,16 @@ namespace
             SendLoginRequest();
             if (!WaitUntil([&]() { return server.hasPendingConnections(); })) return false;
             peer.reset(server.nextPendingConnection());
-            if (Take(25) != QByteArray::fromHex("00000011000100010005616c69636500087061737331323334"))
+            if (Take(25) != QByteArray::fromHex("00000011000200010005616c69636500087061737331323334"))
                 return false;
-            Reply(QByteArray::fromHex("000000010001800101"));
+            Reply(QByteArray::fromHex("000000010002000101"));
             return WaitUntil([&]() { return client.IsAuthenticated(); });
         }
 
         bool LoadProfile()
         {
             SelfInformation::Instance().Refresh();
-            if (Take(8) != QByteArray::fromHex("0000000000010005")) return false;
+            if (Take(8) != QByteArray::fromHex("0000000000020005")) return false;
             Reply(ProfileFrame());
             return WaitUntil([]() { return SelfInformation::Instance().IsReady(); });
         }
@@ -138,8 +138,8 @@ private slots:
 
     void fragmentedAndCoalescedResponses()
     {
-        const QByteArray registration = QByteArray::fromHex("000000010001800401");
-        const QByteArray login = QByteArray::fromHex("000000010001800100");
+        const QByteArray registration = QByteArray::fromHex("000000010002000401");
+        const QByteArray login = QByteArray::fromHex("000000010002000100");
         ServerResponse response;
         QString error;
         for (int split = 0; split < registration.size(); ++split)
@@ -163,10 +163,11 @@ private slots:
     void invalidResponse_data()
     {
         QTest::addColumn<QByteArray>("frame");
-        QTest::newRow("version") << QByteArray::fromHex("000000010002800401");
-        QTest::newRow("length") << QByteArray::fromHex("ffffffff00018004");
-        QTest::newRow("type") << QByteArray::fromHex("000000010001800901");
-        QTest::newRow("result") << QByteArray::fromHex("000000010001800402");
+        QTest::newRow("old-version") << QByteArray::fromHex("000000010001000401");
+        QTest::newRow("old-response-type") << QByteArray::fromHex("000000010002800401");
+        QTest::newRow("length") << QByteArray::fromHex("ffffffff00020004");
+        QTest::newRow("type") << QByteArray::fromHex("000000010002000901");
+        QTest::newRow("result") << QByteArray::fromHex("000000010002000402");
     }
 
     void invalidResponse()
@@ -230,7 +231,7 @@ private slots:
             [&]() { received.append(peer->readAll()); });
         received.append(peer->readAll());
         const QByteArray expectedRegistration = QByteArray::fromHex(
-            "0000001f000100040005616c69636500087061737331323334000ce6b58be8af95e794a8e688b7");
+            "0000001f000200040005616c69636500087061737331323334000ce6b58be8af95e794a8e688b7");
         QTRY_COMPARE(received, expectedRegistration);
         SendCreateUserRequest();
         QTest::qWait(25);
@@ -241,7 +242,7 @@ private slots:
         peer->flush();
         QTest::qWait(25);
         QVERIFY(ClientConnection::Instance().IsBusy());
-        peer->write(QByteArray::fromHex("01800401"));
+        peer->write(QByteArray::fromHex("02000401"));
         peer->flush();
         QTRY_VERIFY(!ClientConnection::Instance().IsBusy());
         QCOMPARE(tabs->currentIndex(), 0);
@@ -252,8 +253,8 @@ private slots:
         loginPassword->setText("wrong123");
         page.findChild<QPushButton*>("loginButton")->click();
         QTRY_COMPARE(received, QByteArray::fromHex(
-            "00000011000100010005616c696365000877726f6e67313233"));
-        peer->write(QByteArray::fromHex("000000010001800100"));
+            "00000011000200010005616c696365000877726f6e67313233"));
+        peer->write(QByteArray::fromHex("000000010002000100"));
         peer->flush();
         QTRY_VERIFY(!ClientConnection::Instance().IsBusy());
         QVERIFY(status->text().contains(QStringLiteral("登录失败")));
@@ -263,12 +264,12 @@ private slots:
         loginPassword->setText("pass1234");
         page.findChild<QPushButton*>("loginButton")->click();
         QTRY_COMPARE(received, QByteArray::fromHex(
-            "00000011000100010005616c69636500087061737331323334"));
-        peer->write(QByteArray::fromHex("000000010001800101"));
+            "00000011000200010005616c69636500087061737331323334"));
+        peer->write(QByteArray::fromHex("000000010002000101"));
         peer->flush();
         QTRY_VERIFY(chat.isVisible());
         QVERIFY(!page.isVisible());
-        QTRY_VERIFY(received.endsWith(QByteArray::fromHex("0000000000010005")));
+        QTRY_VERIFY(received.endsWith(QByteArray::fromHex("0000000000020005")));
         QVERIFY(!chat.findChild<QPushButton*>("sendButton")->isEnabled());
         peer->write(ProfileFrame());
         peer->flush();
@@ -290,7 +291,7 @@ private slots:
     {
         const QByteArray profile = ProfileFrame();
         QCOMPARE(profile, QByteArray::fromHex(
-            "000000170001800501000000010005616c6963650009e788b1e4b8bde4b89d"));
+            "000000170002000501000000010005616c6963650009e788b1e4b8bde4b89d"));
         const QString text = QStringLiteral("<b>你好</b>\n下一行");
         const QByteArray chat = ChatFrame(text);
         for (const QByteArray& frame : {profile, chat})
@@ -324,8 +325,8 @@ private slots:
     void malformedProfileAndChat_data()
     {
         QTest::addColumn<QByteArray>("frame");
-        QTest::newRow("profile-failure-trailing") << Frame(0x8005, QByteArray::fromHex("0001"));
-        QTest::newRow("profile-invalid-result") << Frame(0x8005, QByteArray(1, '\2'));
+        QTest::newRow("profile-failure-trailing") << Frame(SelfInformationMessageType, QByteArray::fromHex("0001"));
+        QTest::newRow("profile-invalid-result") << Frame(SelfInformationMessageType, QByteArray(1, '\2'));
         QTest::newRow("profile-room-zero") << ProfileFrame("alice", "Alice", 0);
         QTest::newRow("profile-invalid-account") << ProfileFrame("bad account", "Alice");
         QTest::newRow("profile-nickname-length") << ProfileFrame("alice", QString(129, 'x'));
@@ -342,8 +343,8 @@ private slots:
         QTest::newRow("chat-invalid-utf8") << frame;
         QByteArray body = ChatFrame("hello").mid(8);
         body.append('x');
-        QTest::newRow("chat-trailing-data") << Frame(0x8002, body);
-        QTest::newRow("chat-old-without-nickname") << Frame(0x8002,
+        QTest::newRow("chat-trailing-data") << Frame(GroupChatMessageType, body);
+        QTest::newRow("chat-old-without-nickname") << Frame(GroupChatMessageType,
             QByteArray::fromHex("000000010003626f62000000026869"));
     }
 
@@ -369,7 +370,7 @@ private slots:
         QVERIFY(!send->isEnabled());
         QVERIFY(!QPixmap(SelfInformation::AvatarResource()).isNull());
         SelfInformation::Instance().Refresh();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000010005"));
+        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
         mock.Reply(ChatFrame(QStringLiteral("资料加载前的消息")) + ChatFrame("other room", 2) +
             ProfileFrame() + ChatFrame(QStringLiteral("你好！\n欢迎加入聊天室。")));
         QTRY_COMPARE(list->count(), 2);
@@ -447,8 +448,8 @@ private slots:
         auto* send = chat.findChild<QPushButton*>("sendButton");
         auto* retry = chat.findChild<QPushButton*>("retryProfileButton");
         SelfInformation::Instance().Refresh();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000010005"));
-        mock.Reply(Frame(0x8005, QByteArray(1, '\0')));
+        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
+        mock.Reply(Frame(SelfInformationMessageType, QByteArray(1, '\0')));
         QTRY_VERIFY(!SelfInformation::Instance().IsLoading());
         QVERIFY(!SelfInformation::Instance().IsReady());
         QVERIFY(retry->isVisible());
@@ -458,7 +459,7 @@ private slots:
         QTest::keyClick(editor, Qt::Key_Return);
         QCOMPARE(editor->toPlainText(), QStringLiteral("保留草稿"));
         retry->click();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000010005"));
+        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
         mock.Reply(ProfileFrame());
         QTRY_VERIFY(SelfInformation::Instance().IsReady());
         QVERIFY(send->isEnabled());
@@ -522,7 +523,7 @@ private slots:
         MockServer mock;
         QVERIFY(mock.Login());
         SelfInformation::Instance().Refresh();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000010005"));
+        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
         mock.Reply(ProfileFrame("someone_else"));
         QTRY_VERIFY(!ClientConnection::Instance().IsConnected());
         QVERIFY(!SelfInformation::Instance().IsReady());
@@ -536,7 +537,7 @@ private slots:
         chat.BeginSession();
         chat.show();
         SelfInformation::Instance().Refresh();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000010005"));
+        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
         QVERIFY(WaitUntil([]() { return !ClientConnection::Instance().IsConnected(); }, 13000));
         QVERIFY(chat.isVisible());
         QVERIFY(!SelfInformation::Instance().IsLoading());
@@ -585,8 +586,8 @@ private slots:
         QScopedPointer<QTcpSocket> peer(server.nextPendingConnection());
         QTRY_VERIFY(peer->bytesAvailable() > 0);
         QCOMPARE(peer->readAll(), QByteArray::fromHex(
-            "0000001200010001000474657374000ae5af86e7a08131323334"));
-        peer->write(QByteArray::fromHex("000000010001800401"));
+            "0000001200020001000474657374000ae5af86e7a08131323334"));
+        peer->write(QByteArray::fromHex("000000010002000401"));
         peer->flush();
         QTRY_VERIFY(!client.IsConnected());
         QVERIFY(!client.IsBusy());
@@ -611,7 +612,7 @@ private slots:
         peer.reset(server.nextPendingConnection());
         QTRY_VERIFY(peer->bytesAvailable() > 0);
         peer->readAll();
-        peer->write(QByteArray::fromHex("000000010001800100"));
+        peer->write(QByteArray::fromHex("000000010002000100"));
         peer->flush();
         QTRY_VERIFY(!client.IsBusy());
         QVERIFY(client.IsConnected());

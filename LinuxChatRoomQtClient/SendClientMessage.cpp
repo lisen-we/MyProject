@@ -47,7 +47,7 @@ namespace
         QByteArray frame;
         QDataStream headerStream(&frame, QIODevice::WriteOnly);
         headerStream.setByteOrder(QDataStream::BigEndian);
-        headerStream << static_cast<quint32>(body.size()) << quint16(1) << type;
+        headerStream << static_cast<quint32>(body.size()) << MessageProtocolVersion << type;
         frame.append(body);
         return frame;
     }
@@ -57,7 +57,7 @@ namespace
         QByteArray frame;
         QDataStream stream(&frame, QIODevice::WriteOnly);
         stream.setByteOrder(QDataStream::BigEndian);
-        stream << static_cast<quint32>(body.size()) << quint16(1) << type;
+        stream << static_cast<quint32>(body.size()) << MessageProtocolVersion << type;
         frame.append(body);
         return frame;
     }

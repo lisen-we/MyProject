@@ -80,8 +80,8 @@ bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
         frame.push_back((n >> 8) & 0xff); frame.push_back(n & 0xff);
     };
     put32(static_cast<std::uint32_t>(4 + 2 + account.size() + 2 + nickname.size() + 4 + text.size()));
-    put16(1);
-    put16(0x8002);
+    put16(ClientProtocolVersion);  // 协议版本号。
+    put16(static_cast<std::uint16_t>(ClientCommandType::GroupChatRequest));  // 群聊消息类型。
     put32(roomId);
     put16(static_cast<std::uint16_t>(account.size()));
     frame.insert(frame.end(), account.begin(), account.end());
@@ -95,10 +95,13 @@ bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
 
 bool SendCreateUserResponse(int clientFd, int epollFd, bool registered)
 {
+    const std::uint16_t type = static_cast<std::uint16_t>(ClientCommandType::CreateUserRequest);
     const unsigned char frame[] = {
         0, 0, 0, 1,  // 正文长度
-        0, 1,        // 协议版本
-        0x80, 0x04,  // 注册响应类型
+        static_cast<unsigned char>(ClientProtocolVersion >> 8),
+        static_cast<unsigned char>(ClientProtocolVersion & 0xff),
+        static_cast<unsigned char>(type >> 8),
+        static_cast<unsigned char>(type & 0xff),  // 注册响应类型
         static_cast<unsigned char>(registered ? 1 : 0)
     };
     return QueueClientFrame(clientFd, epollFd,
@@ -106,8 +109,12 @@ bool SendCreateUserResponse(int clientFd, int epollFd, bool registered)
 }
 bool SendUserLoginResponse(int clientFd, int epollFd, bool loggedIn)
 {
-    // 消息头：正文长度 1、协议版本 1、登录响应类型 0x8001。
-    const unsigned char frame[] = {0, 0, 0, 1, 0, 1, 0x80, 0x01,
+    // 消息头：正文长度 1、协议版本和登录响应类型。
+    const std::uint16_t type = static_cast<std::uint16_t>(ClientCommandType::LoginRequest);
+    const unsigned char frame[] = {0, 0, 0, 1,
+        static_cast<unsigned char>(ClientProtocolVersion >> 8),
+        static_cast<unsigned char>(ClientProtocolVersion & 0xff),
+        static_cast<unsigned char>(type >> 8), static_cast<unsigned char>(type & 0xff),
         static_cast<unsigned char>(loggedIn ? 1 : 0)};
     return QueueClientFrame(clientFd, epollFd,
         reinterpret_cast<const char*>(frame), sizeof(frame));
@@ -126,7 +133,7 @@ bool SendSelfInformationResponse(int clientFd, int epollFd, bool succeeded, cons
         : 1;
     put32(bodySize);
     put16(ClientProtocolVersion);
-    put16(0x8005);
+    put16(static_cast<std::uint16_t>(ClientCommandType::SelfInformationRequest));
     frame.push_back(succeeded ? 1 : 0);
     if (succeeded)
     {

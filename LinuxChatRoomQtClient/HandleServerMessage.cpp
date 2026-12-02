@@ -78,7 +78,7 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
     const quint16 version = qFromBigEndian<quint16>(bytes + 4);
     const quint16 type = qFromBigEndian<quint16>(bytes + 6);
     const bool authResponse = type == CreateUserResponseType || type == LoginResponseType;
-    if (version != 1 || bodySize > MaxMessageBodySize ||
+    if (version != MessageProtocolVersion || bodySize > MaxMessageBodySize ||
         (authResponse && bodySize != 1) ||
         (type == SelfInformationResponseType && bodySize < 1) ||
         (type == GroupChatNotificationType && bodySize < 12) ||
@@ -170,7 +170,7 @@ void ClientConnection::ReadServerMessages()
             emit GroupChatReceived(response.groupChat);
             continue;
         }
-        if (!requestSent_ || response.type != (pendingRequest_ | 0x8000))
+        if (!requestSent_ || response.type != pendingRequest_)
         {
             FailConnection(QStringLiteral("收到了与当前请求不匹配的服务器响应。"));
             return;

@@ -15,7 +15,7 @@ enum class ClientCommandType : std::uint16_t
     SelfInformationRequest = 5
 };
 
-constexpr std::uint16_t ClientProtocolVersion = 1;
+constexpr std::uint16_t ClientProtocolVersion = 2;
 constexpr std::size_t ClientMessageHeaderSize = 8;
 constexpr std::uint32_t MaxClientMessageBodySize = 256u * 1024u;
 constexpr std::uint32_t DefaultChatRoomId = 1;
