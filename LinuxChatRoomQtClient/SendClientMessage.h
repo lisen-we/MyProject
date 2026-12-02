@@ -57,8 +57,8 @@ private:
     QTcpSocket socket_;
     QTimer connectTimer_;
     QTimer responseTimer_;
-    QString host_ = QStringLiteral("127.0.0.1");
-    quint16 port_ = 9527;
+    QString host_;
+    quint16 port_ = 0;
     QString account_;
     QString password_;
     QString nickname_;

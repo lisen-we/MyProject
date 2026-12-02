@@ -136,6 +136,25 @@ private slots:
         SelfInformation::Instance().Clear();
     }
 
+    void unconfiguredServerRejectsConnectionAndLogin()
+    {
+        auto& client = ClientConnection::Instance();
+        QSignalSpy messages(&client, &ClientConnection::StatusMessage);
+        client.ConnectToServer();
+        QVERIFY(!client.IsConnected());
+        QVERIFY(!client.IsConnecting());
+        QCOMPARE(messages.size(), 1);
+        QVERIFY(messages.last().at(1).toBool());
+
+        client.SetUserInput("alice", "pass1234");
+        SendLoginRequest();
+        QVERIFY(!client.IsBusy());
+        QVERIFY(!client.IsConnected());
+        QVERIFY(!client.IsConnecting());
+        QCOMPARE(messages.size(), 2);
+        QVERIFY(messages.last().at(1).toBool());
+    }
+
     void fragmentedAndCoalescedResponses()
     {
         const QByteArray registration = QByteArray::fromHex("000000010002000401");

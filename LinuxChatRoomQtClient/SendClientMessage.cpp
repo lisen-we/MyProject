@@ -239,6 +239,13 @@ void ClientConnection::ConnectToServer()
 {
     if (IsConnected() || IsConnecting())
         return;
+    if (host_.isEmpty() || port_ == 0)
+    {
+        ResetRequest();
+        emit StateChanged();
+        emit StatusMessage(QStringLiteral("请输入服务器地址和有效端口。"), true);
+        return;
+    }
     receiveBuffer_.clear();
     emit StatusMessage(QStringLiteral("正在连接 %1:%2…").arg(host_).arg(port_), false);
     connectTimer_.start(5000);
