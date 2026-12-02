@@ -95,7 +95,9 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
     parsed.type = type;
     bool valid = true;
     const char* body = buffer.constData() + headerSize;
-    if (type == GroupChatNotificationType)
+    switch (type)
+    {
+    case GroupChatNotificationType:
     {
         BodyReader reader(body, static_cast<int>(bodySize));
         quint32 textLength = 0;
@@ -105,13 +107,22 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
             reader.ReadShortText(parsed.groupChat.senderNickname, 128) &&
             reader.Read32(textLength) &&
             reader.ReadText(parsed.groupChat.text, textLength, MaxMessageBodySize) && reader.AtEnd();
+        break;
     }
-    else
+    case LoginResponseType:
+    case CreateUserResponseType:
+    {
+        const unsigned char result = static_cast<unsigned char>(body[0]);
+        parsed.succeeded = result == 1;
+        valid = result <= 1 && bodySize == 1;
+        break;
+    }
+    case SelfInformationResponseType:
     {
         const unsigned char result = static_cast<unsigned char>(body[0]);
         parsed.succeeded = result == 1;
         valid = result <= 1;
-        if (type == SelfInformationResponseType && parsed.succeeded)
+        if (parsed.succeeded)
         {
             BodyReader reader(body + 1, static_cast<int>(bodySize) - 1);
             valid = reader.Read32(parsed.profile.roomId) && parsed.profile.roomId != 0 &&
@@ -120,6 +131,11 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
         }
         else
             valid = valid && bodySize == 1;
+        break;
+    }
+    default:
+        valid = false;
+        break;
     }
     if (!valid)
     {
