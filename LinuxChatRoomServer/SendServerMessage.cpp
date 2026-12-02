@@ -73,21 +73,48 @@ bool FlushClientSendBuffer(int clientFd, int epollFd)
 bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
     const std::string& account, const std::string& nickname, const std::string& text)
 {
-    std::vector<unsigned char> frame;
-    auto put16 = [&](std::uint16_t n) { frame.push_back(n >> 8); frame.push_back(n & 0xff); };
-    auto put32 = [&](std::uint32_t n) {
-        frame.push_back(n >> 24); frame.push_back((n >> 16) & 0xff);
-        frame.push_back((n >> 8) & 0xff); frame.push_back(n & 0xff);
+    const std::uint32_t bodyLength = static_cast<std::uint32_t>(
+        4 + 2 + account.size() + 2 + nickname.size() + 4 + text.size());
+    const std::uint16_t type = static_cast<std::uint16_t>(ClientCommandType::GroupChatRequest);
+    const std::uint16_t accountLength = static_cast<std::uint16_t>(account.size());
+    const std::uint16_t nicknameLength = static_cast<std::uint16_t>(nickname.size());
+    const std::uint32_t textLength = static_cast<std::uint32_t>(text.size());
+
+    // 消息头、房间 ID 和账号长度均以大端序写入。
+    const unsigned char prefix[] = {
+        static_cast<unsigned char>(bodyLength >> 24),
+        static_cast<unsigned char>(bodyLength >> 16),
+        static_cast<unsigned char>(bodyLength >> 8),
+        static_cast<unsigned char>(bodyLength & 0xff),
+        static_cast<unsigned char>(ClientProtocolVersion >> 8),
+        static_cast<unsigned char>(ClientProtocolVersion & 0xff),
+        static_cast<unsigned char>(type >> 8),
+        static_cast<unsigned char>(type & 0xff),
+        static_cast<unsigned char>(roomId >> 24),
+        static_cast<unsigned char>(roomId >> 16),
+        static_cast<unsigned char>(roomId >> 8),
+        static_cast<unsigned char>(roomId & 0xff),
+        static_cast<unsigned char>(accountLength >> 8),
+        static_cast<unsigned char>(accountLength & 0xff)
     };
-    put32(static_cast<std::uint32_t>(4 + 2 + account.size() + 2 + nickname.size() + 4 + text.size()));
-    put16(ClientProtocolVersion);  // 协议版本号。
-    put16(static_cast<std::uint16_t>(ClientCommandType::GroupChatRequest));  // 群聊消息类型。
-    put32(roomId);
-    put16(static_cast<std::uint16_t>(account.size()));
+    const unsigned char nicknameLengthBytes[] = {
+        static_cast<unsigned char>(nicknameLength >> 8),
+        static_cast<unsigned char>(nicknameLength & 0xff)
+    };
+    const unsigned char textLengthBytes[] = {
+        static_cast<unsigned char>(textLength >> 24),
+        static_cast<unsigned char>(textLength >> 16),
+        static_cast<unsigned char>(textLength >> 8),
+        static_cast<unsigned char>(textLength & 0xff)
+    };
+
+    std::vector<unsigned char> frame;
+    frame.reserve(ClientMessageHeaderSize + bodyLength);
+    frame.insert(frame.end(), prefix, prefix + sizeof(prefix));
     frame.insert(frame.end(), account.begin(), account.end());
-    put16(static_cast<std::uint16_t>(nickname.size()));
+    frame.insert(frame.end(), nicknameLengthBytes, nicknameLengthBytes + sizeof(nicknameLengthBytes));
     frame.insert(frame.end(), nickname.begin(), nickname.end());
-    put32(static_cast<std::uint32_t>(text.size()));
+    frame.insert(frame.end(), textLengthBytes, textLengthBytes + sizeof(textLengthBytes));
     frame.insert(frame.end(), text.begin(), text.end());
     return QueueClientFrame(clientFd, epollFd,
         reinterpret_cast<const char*>(frame.data()), frame.size());

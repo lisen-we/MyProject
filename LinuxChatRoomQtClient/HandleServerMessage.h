@@ -42,5 +42,3 @@ enum class ResponseReadResult
 
 ResponseReadResult TakeServerResponse(QByteArray& buffer,
     ServerResponse& response, QString& error);
-QString HandleCreateUserResponse(bool succeeded);
-QString HandleLoginResponse(bool succeeded);

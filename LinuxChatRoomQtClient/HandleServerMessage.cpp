@@ -147,20 +147,6 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
     return ResponseReadResult::Complete;
 }
 
-QString HandleCreateUserResponse(bool succeeded)
-{
-    return succeeded
-        ? QStringLiteral("注册成功，请使用新账号登录。")
-        : QStringLiteral("注册失败：账号可能已存在，或服务器暂时无法处理。");
-}
-
-QString HandleLoginResponse(bool succeeded)
-{
-    return succeeded
-        ? QStringLiteral("登录成功，已连接聊天室服务器。")
-        : QStringLiteral("登录失败：账号或密码不正确，或服务器暂时无法处理。");
-}
-
 void ClientConnection::ReadServerMessages()
 {
     receiveBuffer_.append(socket_.readAll());
@@ -214,12 +200,20 @@ void ClientConnection::ReadServerMessages()
             }
         }
         emit StateChanged();
-        emit StatusMessage(completedRequest == SelfInformationRequestType
-            ? (response.succeeded ? QStringLiteral("个人资料已加载，可以开始聊天。")
-                                  : QStringLiteral("个人资料查询失败，请重试。"))
-            : completedRequest == CreateUserRequestType
-            ? HandleCreateUserResponse(response.succeeded)
-            : HandleLoginResponse(response.succeeded), !response.succeeded);
+        QString statusMessage;
+        if (completedRequest == SelfInformationRequestType)
+            statusMessage = response.succeeded
+                ? QStringLiteral("个人资料已加载，可以开始聊天。")
+                : QStringLiteral("个人资料查询失败，请重试。");
+        else if (completedRequest == CreateUserRequestType)
+            statusMessage = response.succeeded
+                ? QStringLiteral("注册成功，请使用新账号登录。")
+                : QStringLiteral("注册失败：账号可能已存在，或服务器暂时无法处理。");
+        else
+            statusMessage = response.succeeded
+                ? QStringLiteral("登录成功，已连接聊天室服务器。")
+                : QStringLiteral("登录失败：账号或密码不正确，或服务器暂时无法处理。");
+        emit StatusMessage(statusMessage, !response.succeeded);
         emit RequestFinished(completedRequest, response.succeeded);
     }
 }
