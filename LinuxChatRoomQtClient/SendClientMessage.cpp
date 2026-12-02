@@ -180,40 +180,42 @@ bool ClientConnection::IsBusy() const
 bool ClientConnection::IsAuthenticated() const { return authenticated_; }
 QString ClientConnection::AuthenticatedAccount() const { return authenticatedAccount_; }
 
-void ClientConnection::RequestSelfInformation()
+void SendGetInfRequest()
 {
-    if (!IsConnected() || !IsAuthenticated() || IsBusy())
+    auto& connection = ClientConnection::Instance();
+    if (!connection.IsConnected() || !connection.IsAuthenticated() || connection.IsBusy())
     {
-        emit StatusMessage(QStringLiteral("请先登录，并等待当前请求完成。"), true);
+        emit connection.StatusMessage(QStringLiteral("请先登录，并等待当前请求完成。"), true);
         return;
     }
-    profileReady_ = false;
-    pendingRequest_ = SelfInformationRequestType;
-    pendingFrame_ = WrapFrame(SelfInformationRequestType, QByteArray());
-    requestSent_ = false;
-    emit StateChanged();
-    WritePendingRequest();
+    connection.profileReady_ = false;
+    connection.pendingRequest_ = SelfInformationRequestType;
+    connection.pendingFrame_ = WrapFrame(SelfInformationRequestType, QByteArray());
+    connection.requestSent_ = false;
+    emit connection.StateChanged();
+    connection.WritePendingRequest();
 }
 
-bool ClientConnection::SendGroupChatRequest(quint32 roomId, const QString& text)
+bool SendGroupChatRequest(quint32 roomId, const QString& text)
 {
-    if (!IsConnected() || !IsAuthenticated() || !profileReady_ || IsBusy() ||
-        roomId == 0 || roomId != profile_.roomId)
+    auto& connection = ClientConnection::Instance();
+    if (!connection.IsConnected() || !connection.IsAuthenticated() || !connection.profileReady_ || connection.IsBusy() ||
+        roomId == 0 || roomId != connection.profile_.roomId)
     {
-        emit StatusMessage(QStringLiteral("连接或个人资料尚未就绪，暂时无法发送。"), true);
+        emit connection.StatusMessage(QStringLiteral("连接或个人资料尚未就绪，暂时无法发送。"), true);
         return false;
     }
     if (text.trimmed().isEmpty())
     {
-        emit StatusMessage(QStringLiteral("不能发送空白消息。"), true);
+        emit connection.StatusMessage(QStringLiteral("不能发送空白消息。"), true);
         return false;
     }
     const QByteArray bytes = text.toUtf8();
-    const int notificationOverhead = 12 + profile_.account.toUtf8().size() +
-        profile_.nickname.toUtf8().size();
+    const int notificationOverhead = 12 + connection.profile_.account.toUtf8().size() +
+        connection.profile_.nickname.toUtf8().size();
     if (bytes.size() > static_cast<int>(MaxMessageBodySize) - notificationOverhead)
     {
-        emit StatusMessage(QStringLiteral("消息太长，加入发送者信息后不能超过 256 KiB。"), true);
+        emit connection.StatusMessage(QStringLiteral("消息太长，加入发送者信息后不能超过 256 KiB。"), true);
         return false;
     }
     QByteArray body;
@@ -223,14 +225,14 @@ bool ClientConnection::SendGroupChatRequest(quint32 roomId, const QString& text)
     body.append(bytes);
     const QByteArray frame = WrapFrame(GroupChatRequestType, body);
     constexpr qint64 maxQueuedBytes = 4 * 1024 * 1024;
-    if (socket_.bytesToWrite() + chatSendBuffer_.size() + frame.size() > maxQueuedBytes)
+    if (connection.socket_.bytesToWrite() + connection.chatSendBuffer_.size() + frame.size() > maxQueuedBytes)
     {
-        emit StatusMessage(QStringLiteral("待发送消息较多，请稍后再试。"), true);
+        emit connection.StatusMessage(QStringLiteral("待发送消息较多，请稍后再试。"), true);
         return false;
     }
-    chatSendBuffer_.append(frame);
-    WritePendingRequest();
-    return IsConnected() && IsAuthenticated();
+    connection.chatSendBuffer_.append(frame);
+    connection.WritePendingRequest();
+    return connection.IsConnected() && connection.IsAuthenticated();
 }
 
 void ClientConnection::ConnectToServer()

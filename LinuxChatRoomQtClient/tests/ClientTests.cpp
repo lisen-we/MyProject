@@ -480,7 +480,7 @@ private slots:
             Put32(body, static_cast<quint32>(text.toUtf8().size()));
             body.append(text.toUtf8());
             expected.append(Frame(2, body));
-            QVERIFY(ClientConnection::Instance().SendGroupChatRequest(1, text));
+            QVERIFY(SendGroupChatRequest(1, text));
         }
         QCOMPARE(mock.Take(expected.size()), expected);
         QVERIFY(!ClientConnection::Instance().IsBusy());

@@ -196,7 +196,7 @@ void ChatRoomMainWindow::SendMessage()
     if (!active_) return;
     const QString text = ui_->messageEdit->toPlainText();
     const auto profile = information_.Profile();
-    if (!connection_.SendGroupChatRequest(profile.roomId, text)) return;
+    if (!SendGroupChatRequest(profile.roomId, text)) return;
     GroupChatMessage message;
     message.roomId = profile.roomId;
     message.senderAccount = profile.account;

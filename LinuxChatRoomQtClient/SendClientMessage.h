@@ -12,9 +12,10 @@ constexpr quint16 CreateUserRequestType = CreateUserMessageType;
 constexpr quint16 SelfInformationRequestType = SelfInformationMessageType;
 constexpr quint16 GroupChatRequestType = GroupChatMessageType;
 
-// These entry points use the input stored in the application's TCP connection.
 void SendCreateUserRequest();
 void SendLoginRequest();
+void SendGetInfRequest();
+bool SendGroupChatRequest(quint32 roomId, const QString& text);
 
 class ClientConnection final : public QObject
 {
@@ -32,10 +33,6 @@ public:
     bool IsBusy() const;
     bool IsAuthenticated() const;
     QString AuthenticatedAccount() const;
-    // 0x0005 has an empty body and uses this connection's authenticated session.
-    void RequestSelfInformation();
-    // 0x0002 body: room:u32, text length:u32, UTF-8 text. No response is expected.
-    bool SendGroupChatRequest(quint32 roomId, const QString& text);
 
 signals:
     void StateChanged();
@@ -48,6 +45,8 @@ private:
     explicit ClientConnection(QObject* parent);
     friend void SendCreateUserRequest();
     friend void SendLoginRequest();
+    friend void SendGetInfRequest();
+    friend bool SendGroupChatRequest(quint32 roomId, const QString& text);
     void SendRequest(quint16 requestType);
     void WritePendingRequest();
     void ReadServerMessages();

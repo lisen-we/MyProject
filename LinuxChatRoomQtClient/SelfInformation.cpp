@@ -62,7 +62,7 @@ void SelfInformation::Refresh()
     ready_ = false;
     error_.clear();
     emit Changed();
-    connection.RequestSelfInformation();
+    SendGetInfRequest();
 }
 
 void SelfInformation::Clear()
