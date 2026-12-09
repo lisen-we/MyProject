@@ -160,10 +160,34 @@ namespace
                                             throw std::runtime_error("Failed to send self information response");
                                         break;
                                     }
+                                    case ClientCommandType::FileUploadRequest:
                                     case ClientCommandType::FileChunk:
+                                    case ClientCommandType::FileUploadComplete:
+                                    case ClientCommandType::FileUploadCancel:
                                     {
+                                        FileUploadOperation operation = FileUploadOperation::Create;
+                                        ClientCommandType responseType = parsed.header.type;
+                                        if (parsed.header.type == ClientCommandType::FileChunk)
+                                        {
+                                            operation = FileUploadOperation::Chunk;
+                                            responseType = ClientCommandType::FileChunkResult;
+                                        }
+                                        else if (parsed.header.type == ClientCommandType::FileUploadComplete)
+                                            operation = FileUploadOperation::Complete;
+                                        else if (parsed.header.type == ClientCommandType::FileUploadCancel)
+                                            operation = FileUploadOperation::Cancel;
+                                        FileTransferResult fileResult;
+                                        const bool succeeded = HandleFileSendRequest(ready_fd, operation, parsed, fileResult);
+                                        if (!succeeded)
+                                            std::cout << "File upload request from fd = " << ready_fd
+                                                      << " failed: " << fileResult.errorMessage << std::endl;
+                                        if (!SendFileTransferResult(ready_fd, epfd,
+                                            static_cast<std::uint16_t>(responseType), succeeded, fileResult))
+                                            throw std::runtime_error("Failed to send file upload response");
                                         break;
                                     }
+                                    case ClientCommandType::FileChunkResult:
+                                        throw std::runtime_error("Unexpected server-only message type");
                                     }
                                 }
                                 continue;

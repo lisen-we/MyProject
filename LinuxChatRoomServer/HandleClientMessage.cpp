@@ -8,6 +8,10 @@
 #include <stdexcept>
 #include <utility>
 #include <memory>
+#include <cerrno>
+#include <limits>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <hiredis/hiredis.h>
 #include <sodium.h>
 
@@ -132,6 +136,15 @@ bool ProcessClientMessage(int client_fd)
         if (bodySize < 16 || bodySize - 16 > MaxFileChunkDataSize)
             throw std::runtime_error("Invalid file chunk size");
         break;
+    case ClientCommandType::FileUploadRequest:
+        if (bodySize < 14)
+            throw std::runtime_error("File upload request is too short");
+        break;
+    case ClientCommandType::FileUploadComplete:
+    case ClientCommandType::FileUploadCancel:
+        if (bodySize != 8)
+            throw std::runtime_error("Invalid file upload control size");
+        break;
     case ClientCommandType::SelfInformationRequest:
         if (bodySize != 0)
             throw std::runtime_error("Invalid self information request size");
@@ -202,6 +215,22 @@ bool ProcessClientMessage(int client_fd)
         parsed.fileChunk.transferId = ReadBigEndian<std::uint64_t>(body);
         parsed.fileChunk.offset = ReadBigEndian<std::uint64_t>(body + 8);
         parsed.fileChunk.data.assign(body + 16, body + bodySize);
+        break;
+    case ClientCommandType::FileUploadRequest:
+    {
+        parsed.fileUpload.roomId = ReadBigEndian<std::uint32_t>(body);
+        parsed.fileUpload.fileSize = ReadBigEndian<std::uint64_t>(body + 4);
+        const std::size_t nameLength = ReadBigEndian<std::uint16_t>(body + 12);
+        if (nameLength != bodySize - 14)
+            throw std::runtime_error("Invalid upload file name length");
+        parsed.fileUpload.fileName.assign(body + 14, nameLength);
+        break;
+    }
+    case ClientCommandType::FileUploadComplete:
+        parsed.fileUploadComplete.transferId = ReadBigEndian<std::uint64_t>(body);
+        break;
+    case ClientCommandType::FileUploadCancel:
+        parsed.fileCancel.transferId = ReadBigEndian<std::uint64_t>(body);
         break;
     case ClientCommandType::SelfInformationRequest:
         break;
@@ -339,9 +368,473 @@ bool HandleChatRequest(int clientFd, int epollFd, const ParsedClientMessage& par
     }
     return true;
 }
-bool HandleFileSendRequest(const ParsedClientMessage& parsed)
+namespace
 {
+    using RedisConnection = std::unique_ptr<redisContext, decltype(&redisFree)>;
+    using RedisResponse = std::unique_ptr<redisReply, decltype(&freeReplyObject)>;
 
+    RedisConnection OpenUploadRedis()
+    {
+        timeval timeout{1, 0};
+        RedisConnection context(redisConnectWithTimeout("127.0.0.1", 6379, timeout), &redisFree);
+        if (!context || context->err || redisSetTimeout(context.get(), timeout) != REDIS_OK)
+            context.reset();
+        return context;
+    }
+
+    struct UploadRecord
+    {
+        std::uint64_t fileId = 0;
+        std::uint64_t roomId = 0;
+        std::uint64_t fileSize = 0;
+        std::uint64_t nextOffset = 0;
+        std::string owner;
+        std::string status;
+    };
+
+    bool ParseUploadNumber(const std::string& text, std::uint64_t& value)
+    {
+        if (text.empty()) return false;
+        value = 0;
+        for (char ch : text)
+        {
+            if (ch < '0' || ch > '9') return false;
+            const unsigned int digit = static_cast<unsigned int>(ch - '0');
+            if (value > (UINT64_MAX - digit) / 10) return false;
+            value = value * 10 + digit;
+        }
+        return true;
+    }
+
+    std::string UploadFileKey(std::uint64_t fileId)
+    {
+        return "chat:file:" + std::to_string(fileId);
+    }
+
+    std::string UploadTransferKey(std::uint64_t transferId)
+    {
+        return "chat:transfer:" + std::to_string(transferId);
+    }
+
+    std::string UploadPath(std::uint64_t fileId, bool temporary)
+    {
+        return "filedata/" + std::to_string(fileId) + (temporary ? ".part" : "");
+    }
+
+    bool LoadUploadRecord(redisContext* context, std::uint64_t transferId,
+        UploadRecord& record, FileTransferResult& result)
+    {
+        const std::string key = UploadTransferKey(transferId);
+        RedisResponse reply(static_cast<redisReply*>(redisCommand(context,
+            "HMGET %b fileId owner room size nextOffset status", key.data(), key.size())), &freeReplyObject);
+        if (!reply || reply->type != REDIS_REPLY_ARRAY || reply->elements != 6)
+        {
+            result.errorMessage = "Could not read upload task from Redis";
+            return false;
+        }
+        for (std::size_t i = 0; i < reply->elements; ++i)
+        {
+            if (!reply->element[i] || reply->element[i]->type != REDIS_REPLY_STRING || !reply->element[i]->str)
+            {
+                result.errorMessage = "Upload task does not exist or is invalid";
+                return false;
+            }
+        }
+        auto field = [&](std::size_t i) {
+            return std::string(reply->element[i]->str, reply->element[i]->len);
+        };
+        if (!ParseUploadNumber(field(0), record.fileId) || record.fileId == 0 ||
+            !ParseUploadNumber(field(2), record.roomId) ||
+            !ParseUploadNumber(field(3), record.fileSize) ||
+            !ParseUploadNumber(field(4), record.nextOffset) ||
+            record.nextOffset > record.fileSize ||
+            record.fileSize > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+        {
+            result.errorMessage = "Upload task metadata is invalid";
+            return false;
+        }
+        record.owner = field(1);
+        record.status = field(5);
+        result.transferId = transferId;
+        return true;
+    }
+
+    bool CheckUploadOwner(const clientSession& session, const UploadRecord& record,
+        FileTransferResult& result)
+    {
+        if (session.account.empty() || session.account != record.owner ||
+            session.roomId == 0 || session.roomId != record.roomId)
+        {
+            result.errorMessage = "Upload task is not accessible to this session";
+            return false;
+        }
+        result.fileId = record.fileId;
+        result.nextOffset = record.nextOffset;
+        return true;
+    }
+
+    bool UploadBytesMatch(int fd, const FileChunkBody& chunk)
+    {
+        std::vector<std::uint8_t> existing(chunk.data.size());
+        std::size_t readBytes = 0;
+        while (readBytes < existing.size())
+        {
+            const ssize_t count = pread(fd, existing.data() + readBytes, existing.size() - readBytes,
+                static_cast<off_t>(chunk.offset + readBytes));
+            if (count > 0) readBytes += static_cast<std::size_t>(count);
+            else if (count < 0 && errno == EINTR) continue;
+            else return false;
+        }
+        return existing == chunk.data;
+    }
+
+    bool CreateUploadTask(const clientSession& session, const FileUploadRequest& request,
+        FileTransferResult& result)
+    {
+        if (session.account.empty() || session.roomId == 0 || request.roomId != session.roomId ||
+            request.fileName.empty() || request.fileName.size() > 255 ||
+            request.fileName == "." || request.fileName == ".." ||
+            request.fileName.find('/') != std::string::npos ||
+            request.fileName.find('\\') != std::string::npos ||
+            request.fileName.find('\0') != std::string::npos || !IsValidUtf8(request.fileName) ||
+            request.fileSize > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+        {
+            result.errorMessage = "Invalid upload room, file name, or size";
+            return false;
+        }
+        RedisConnection context = OpenUploadRedis();
+        if (!context || sodium_init() < 0)
+        {
+            result.errorMessage = "Could not connect to Redis or initialize ID generation";
+            return false;
+        }
+        // 两个 ID 的记录必须一起创建，避免并发分配时覆盖已有任务。
+        const char* script = R"(
+            if redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then return 0 end
+            redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'room', ARGV[2],
+                'name', ARGV[3], 'size', ARGV[4], 'fileId', ARGV[5],
+                'transferId', ARGV[6], 'status', 'uploading')
+            redis.call('HSET', KEYS[2], 'owner', ARGV[1], 'room', ARGV[2],
+                'size', ARGV[4], 'fileId', ARGV[5], 'nextOffset', '0', 'status', 'uploading')
+            return 1
+        )";
+        for (int attempt = 0; attempt < 16; ++attempt)
+        {
+            std::uint64_t fileId = 0, transferId = 0;
+            randombytes_buf(&fileId, sizeof(fileId));
+            randombytes_buf(&transferId, sizeof(transferId));
+            if (fileId == 0 || transferId == 0 || fileId == transferId) continue;
+            const std::string temporary = UploadPath(fileId, true);
+            const std::string finalPath = UploadPath(fileId, false);
+            struct stat info{};
+            if (lstat(finalPath.c_str(), &info) == 0) continue;
+            if (errno != ENOENT)
+            {
+                result.errorMessage = "Could not check upload storage";
+                return false;
+            }
+            const int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd == -1)
+            {
+                if (errno == EEXIST) continue;
+                result.errorMessage = "Could not create temporary upload file";
+                return false;
+            }
+            close(fd);
+            const std::string fileKey = UploadFileKey(fileId);
+            const std::string transferKey = UploadTransferKey(transferId);
+            const std::string room = std::to_string(request.roomId);
+            const std::string size = std::to_string(request.fileSize);
+            const std::string file = std::to_string(fileId);
+            const std::string transfer = std::to_string(transferId);
+            RedisResponse reply(static_cast<redisReply*>(redisCommand(context.get(),
+                "EVAL %s 2 %b %b %b %b %b %b %b %b", script,
+                fileKey.data(), fileKey.size(), transferKey.data(), transferKey.size(),
+                session.account.data(), session.account.size(), room.data(), room.size(),
+                request.fileName.data(), request.fileName.size(), size.data(), size.size(),
+                file.data(), file.size(), transfer.data(), transfer.size())), &freeReplyObject);
+            if (reply && reply->type == REDIS_REPLY_INTEGER && reply->integer == 1)
+            {
+                result.fileId = fileId;
+                result.transferId = transferId;
+                return true;
+            }
+            unlink(temporary.c_str());
+            if (reply && reply->type == REDIS_REPLY_INTEGER && reply->integer == 0) continue;
+            result.errorMessage = "Could not create upload metadata in Redis";
+            return false;
+        }
+        result.errorMessage = "Could not allocate an unused upload ID";
+        return false;
+    }
+
+    bool WriteUploadChunk(const clientSession& session, const FileChunkBody& chunk, FileTransferResult& result)
+    {
+        result.transferId = chunk.transferId;
+        RedisConnection context = OpenUploadRedis();
+        if (!context) { result.errorMessage = "Could not connect to Redis"; return false; }
+        UploadRecord record;
+        if (!LoadUploadRecord(context.get(), chunk.transferId, record, result) ||
+            !CheckUploadOwner(session, record, result)) return false;
+        if (record.status != "uploading" || chunk.data.empty() || chunk.data.size() > MaxFileChunkDataSize ||
+            chunk.offset > record.nextOffset || chunk.offset > record.fileSize ||
+            chunk.data.size() > record.fileSize - chunk.offset ||
+            (chunk.offset < record.nextOffset && chunk.data.size() > record.nextOffset - chunk.offset))
+        {
+            result.errorMessage = "Invalid upload state, offset, or chunk size";
+            return false;
+        }
+        const std::string path = UploadPath(record.fileId, true);
+        const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd == -1) { result.errorMessage = "Could not open temporary upload file"; return false; }
+        struct stat info{};
+        if (fstat(fd, &info) == -1 || !S_ISREG(info.st_mode) || info.st_size < 0)
+        {
+            close(fd);
+            result.errorMessage = "Could not inspect temporary upload file";
+            return false;
+        }
+        const std::uint64_t actualSize = static_cast<std::uint64_t>(info.st_size);
+        // 确认消息丢失时，允许客户端重发内容相同的已写入分块。
+        if (chunk.offset < record.nextOffset)
+        {
+            const bool matches = actualSize == record.nextOffset && UploadBytesMatch(fd, chunk);
+            close(fd);
+            if (!matches) result.errorMessage = "Repeated upload chunk does not match saved data";
+            return matches;
+        }
+        const std::uint64_t chunkEnd = chunk.offset + chunk.data.size();
+        // 磁盘写入成功但 Redis 更新失败时，重试可重新确认同一分块。
+        if (actualSize == chunkEnd)
+        {
+            if (!UploadBytesMatch(fd, chunk))
+            {
+                close(fd);
+                result.errorMessage = "Upload chunk does not match unconfirmed data";
+                return false;
+            }
+        }
+        else if (actualSize != record.nextOffset)
+        {
+            close(fd);
+            result.errorMessage = "Temporary file size does not match upload progress";
+            return false;
+        }
+        std::size_t written = 0;
+        while (actualSize == record.nextOffset && written < chunk.data.size())
+        {
+            const ssize_t count = pwrite(fd, chunk.data.data() + written, chunk.data.size() - written,
+                static_cast<off_t>(record.nextOffset + written));
+            if (count > 0) written += static_cast<std::size_t>(count);
+            else if (count < 0 && errno == EINTR) continue;
+            else
+            {
+                const bool rolledBack = ftruncate(fd, static_cast<off_t>(record.nextOffset)) == 0;
+                close(fd);
+                result.errorMessage = rolledBack ? "Could not write upload chunk"
+                    : "Could not write or roll back upload chunk; recovery required";
+                return false;
+            }
+        }
+        if (close(fd) == -1)
+        {
+            result.errorMessage = "Could not close upload file; retry the chunk";
+            return false;
+        }
+        const std::uint64_t next = chunkEnd;
+        const std::string key = UploadTransferKey(chunk.transferId);
+        const std::string offset = std::to_string(next);
+        RedisResponse reply(static_cast<redisReply*>(redisCommand(context.get(),
+            "HSET %b nextOffset %b", key.data(), key.size(), offset.data(), offset.size())), &freeReplyObject);
+        if (!reply || reply->type != REDIS_REPLY_INTEGER)
+        {
+            result.errorMessage = "Chunk written but Redis progress update failed; recovery required";
+            return false;
+        }
+        result.nextOffset = next;
+        return true;
+    }
+
+    bool FinishUploadTask(const clientSession& session, const FileUploadCompleteRequest& request, FileTransferResult& result)
+    {
+        result.transferId = request.transferId;
+        RedisConnection context = OpenUploadRedis();
+        if (!context) { result.errorMessage = "Could not connect to Redis"; return false; }
+        UploadRecord record;
+        if (!LoadUploadRecord(context.get(), request.transferId, record, result) ||
+            !CheckUploadOwner(session, record, result)) return false;
+        const std::string temporary = UploadPath(record.fileId, true);
+        const std::string finalPath = UploadPath(record.fileId, false);
+        struct stat finalInfo{};
+        if (record.status == "completed")
+        {
+            if (lstat(finalPath.c_str(), &finalInfo) == 0 && S_ISREG(finalInfo.st_mode) &&
+                finalInfo.st_size >= 0 && static_cast<std::uint64_t>(finalInfo.st_size) == record.fileSize)
+            {
+                struct stat temporaryInfo{};
+                if (lstat(temporary.c_str(), &temporaryInfo) == 0 &&
+                    temporaryInfo.st_dev == finalInfo.st_dev && temporaryInfo.st_ino == finalInfo.st_ino &&
+                    unlink(temporary.c_str()) == -1 && errno != ENOENT)
+                {
+                    result.errorMessage = "Upload published but temporary file cleanup failed";
+                    return false;
+                }
+                return true;
+            }
+            result.errorMessage = "Completed upload file is missing or invalid";
+            return false;
+        }
+        if (record.status != "uploading" || record.nextOffset != record.fileSize)
+        {
+            result.errorMessage = "Upload is not complete";
+            return false;
+        }
+        struct stat tempInfo{};
+        if (lstat(temporary.c_str(), &tempInfo) == -1 || !S_ISREG(tempInfo.st_mode) ||
+            tempInfo.st_size < 0 || static_cast<std::uint64_t>(tempInfo.st_size) != record.fileSize)
+        {
+            result.errorMessage = "Temporary upload file is missing or has an invalid size";
+            return false;
+        }
+        // 使用硬链接发布，避免覆盖已有文件；Redis 更新成功后移除临时名。
+        if (link(temporary.c_str(), finalPath.c_str()) == -1)
+        {
+            if (errno != EEXIST || lstat(finalPath.c_str(), &finalInfo) == -1 ||
+                tempInfo.st_dev != finalInfo.st_dev || tempInfo.st_ino != finalInfo.st_ino)
+            {
+                result.errorMessage = "Could not publish upload file";
+                return false;
+            }
+        }
+        const std::string fileKey = UploadFileKey(record.fileId);
+        const std::string transferKey = UploadTransferKey(request.transferId);
+        const char* script = R"(
+            if redis.call('HGET', KEYS[1], 'status') ~= 'uploading' or
+               redis.call('HGET', KEYS[2], 'status') ~= 'uploading' then return 0 end
+            redis.call('HSET', KEYS[1], 'status', 'available')
+            redis.call('HSET', KEYS[2], 'status', 'completed')
+            return 1
+        )";
+        RedisResponse reply(static_cast<redisReply*>(redisCommand(context.get(),
+            "EVAL %s 2 %b %b", script, fileKey.data(), fileKey.size(),
+            transferKey.data(), transferKey.size())), &freeReplyObject);
+        if (!reply || reply->type != REDIS_REPLY_INTEGER || reply->integer != 1)
+        {
+            result.errorMessage = "Could not finalize upload metadata in Redis";
+            return false;
+        }
+        if (unlink(temporary.c_str()) == -1 && errno != ENOENT)
+        {
+            result.errorMessage = "Upload published but temporary file cleanup failed";
+            return false;
+        }
+        return true;
+    }
+
+    bool CancelUploadTask(const clientSession& session, const FileCancelRequest& request, FileTransferResult& result)
+    {
+        result.transferId = request.transferId;
+        RedisConnection context = OpenUploadRedis();
+        if (!context) { result.errorMessage = "Could not connect to Redis"; return false; }
+        UploadRecord record;
+        if (!LoadUploadRecord(context.get(), request.transferId, record, result) ||
+            !CheckUploadOwner(session, record, result)) return false;
+        if (record.status != "uploading" && record.status != "cancelled")
+        {
+            result.errorMessage = "Upload task cannot be cancelled";
+            return false;
+        }
+        const std::string fileKey = UploadFileKey(record.fileId);
+        const std::string transferKey = UploadTransferKey(request.transferId);
+        const char* script = R"(
+            local state = redis.call('HGET', KEYS[2], 'status')
+            if state ~= 'uploading' and state ~= 'cancelled' then return 0 end
+            redis.call('HSET', KEYS[1], 'status', 'cancelled')
+            redis.call('HSET', KEYS[2], 'status', 'cancelled')
+            return 1
+        )";
+        RedisResponse reply(static_cast<redisReply*>(redisCommand(context.get(),
+            "EVAL %s 2 %b %b", script, fileKey.data(), fileKey.size(),
+            transferKey.data(), transferKey.size())), &freeReplyObject);
+        if (!reply || reply->type != REDIS_REPLY_INTEGER || reply->integer != 1)
+        {
+            result.errorMessage = "Could not cancel upload metadata in Redis";
+            return false;
+        }
+        const std::string temporary = UploadPath(record.fileId, true);
+        const std::string finalPath = UploadPath(record.fileId, false);
+        struct stat temporaryInfo{}, finalInfo{};
+        if (lstat(temporary.c_str(), &temporaryInfo) == 0 && lstat(finalPath.c_str(), &finalInfo) == 0 &&
+            temporaryInfo.st_dev == finalInfo.st_dev && temporaryInfo.st_ino == finalInfo.st_ino &&
+            unlink(finalPath.c_str()) == -1 && errno != ENOENT)
+        {
+            result.errorMessage = "Could not remove unpublished upload file";
+            return false;
+        }
+        if (unlink(temporary.c_str()) == -1 && errno != ENOENT)
+        {
+            result.errorMessage = "Could not remove temporary upload file";
+            return false;
+        }
+        RedisResponse removed(static_cast<redisReply*>(redisCommand(context.get(),
+            "DEL %b %b", fileKey.data(), fileKey.size(), transferKey.data(), transferKey.size())), &freeReplyObject);
+        if (!removed || removed->type != REDIS_REPLY_INTEGER)
+        {
+            result.errorMessage = "Could not remove cancelled upload metadata";
+            return false;
+        }
+        return true;
+    }
+}
+
+bool HandleFileSendRequest(int clientFd, FileUploadOperation operation,
+    const ParsedClientMessage& parsed, FileTransferResult& result)
+{
+    result = FileTransferResult{};
+    if (operation == FileUploadOperation::Chunk) result.transferId = parsed.fileChunk.transferId;
+    else if (operation == FileUploadOperation::Complete) result.transferId = parsed.fileUploadComplete.transferId;
+    else if (operation == FileUploadOperation::Cancel) result.transferId = parsed.fileCancel.transferId;
+    const auto it = sessions.find(clientFd);
+    if (it == sessions.end() || !it->second.loggedIn)
+    {
+        result.errorMessage = "Client is not authenticated";
+        return false;
+    }
+
+    switch (operation)
+    {
+    case FileUploadOperation::Create:
+        if (parsed.header.type != ClientCommandType::FileUploadRequest)
+        {
+            result.errorMessage = "Invalid file upload request type";
+            return false;
+        }
+        return CreateUploadTask(it->second, parsed.fileUpload, result);
+    case FileUploadOperation::Chunk:
+        if (parsed.header.type != ClientCommandType::FileChunk)
+        {
+            result.errorMessage = "Invalid file chunk message type";
+            return false;
+        }
+        return WriteUploadChunk(it->second, parsed.fileChunk, result);
+    case FileUploadOperation::Complete:
+        if (parsed.header.type != ClientCommandType::FileUploadComplete)
+        {
+            result.errorMessage = "Invalid file upload completion type";
+            return false;
+        }
+        return FinishUploadTask(it->second, parsed.fileUploadComplete, result);
+    case FileUploadOperation::Cancel:
+        if (parsed.header.type != ClientCommandType::FileUploadCancel)
+        {
+            result.errorMessage = "Invalid file upload cancellation type";
+            return false;
+        }
+        return CancelUploadTask(it->second, parsed.fileCancel, result);
+    default:
+        result.errorMessage = "Unknown file upload operation";
+        return false;
+    }
 }
 bool HandleCreateUserRequest(const ParsedClientMessage& parsed)
 {

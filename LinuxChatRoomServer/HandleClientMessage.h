@@ -12,7 +12,11 @@ enum class ClientCommandType : std::uint16_t
     GroupChatRequest = 2,
     FileChunk = 3,
     CreateUserRequest = 4,
-    SelfInformationRequest = 5
+    SelfInformationRequest = 5,
+    FileUploadRequest = 6,
+    FileUploadComplete = 7,
+    FileChunkResult = 9,
+    FileUploadCancel = 10
 };
 
 constexpr std::uint16_t ClientProtocolVersion = 2;
@@ -64,7 +68,7 @@ struct FileChunkBody
     std::vector<std::uint8_t> data;
 };
 
-// 文件传输数据模型；除已有分块外，报文格式和解析尚未实现。
+// 创建上传正文：房间 ID（4）、文件大小（8）、文件名长度（2）及 UTF-8 文件名。
 struct FileUploadRequest
 {
     std::uint32_t roomId = 0;
@@ -90,6 +94,23 @@ struct FileCancelRequest
     std::uint64_t transferId = 0;
 };
 
+// 内部处理阶段，不代表已定义的网络消息类型。
+enum class FileUploadOperation
+{
+    Create,
+    Chunk,
+    Complete,
+    Cancel
+};
+
+struct FileTransferResult
+{
+    std::uint64_t fileId = 0;
+    std::uint64_t transferId = 0;
+    std::uint64_t nextOffset = 0;
+    std::string errorMessage;
+};
+
 // 根据 header.type 读取对应的正文成员，其他成员保持默认值。
 struct ParsedClientMessage
 {
@@ -98,6 +119,9 @@ struct ParsedClientMessage
     CreateUserRequestBody createUser;
     GroupChatRequestBody groupChat;
     FileChunkBody fileChunk;
+    FileUploadRequest fileUpload;
+    FileUploadCompleteRequest fileUploadComplete;
+    FileCancelRequest fileCancel;
 };
 
 struct UserProfile
@@ -129,5 +153,6 @@ bool ProcessClientMessage(int client_fd);
 bool HandleCreateUserRequest(const ParsedClientMessage& parsed);
 bool HandleLoginRequest(const ParsedClientMessage& parsed);
 bool HandleChatRequest(int clientFd, int epollFd, const ParsedClientMessage& parsed);
-bool HandleFileSendRequest(const ParsedClientMessage& parsed);
+bool HandleFileSendRequest(int clientFd, FileUploadOperation operation,
+    const ParsedClientMessage& parsed, FileTransferResult& result);
 bool HandleQueryRequest(int client_fd, const ParsedClientMessage& parsed, UserProfile& profile);

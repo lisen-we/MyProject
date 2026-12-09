@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Run the file-upload protocol against an isolated Redis and server instance."""
+
+import pathlib
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+
+SOURCE = pathlib.Path(__file__).resolve().parents[1]
+VERSION = 2
+LOGIN, REGISTER, CHUNK, CREATE, FINISH, CHUNK_RESULT, CANCEL = 1, 4, 3, 6, 7, 9, 10
+
+
+def available_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def frame(kind, body=b""):
+    return struct.pack(">IHH", len(body), VERSION, kind) + body
+
+
+def field(value):
+    return struct.pack(">H", len(value)) + value
+
+
+def read_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        part = sock.recv(size - len(data))
+        if not part:
+            raise AssertionError("Connection closed before full response")
+        data.extend(part)
+    return bytes(data)
+
+
+def response(sock, expected_type):
+    length, version, kind = struct.unpack(">IHH", read_exact(sock, 8))
+    if (version, kind) != (VERSION, expected_type):
+        raise AssertionError((version, kind, expected_type))
+    return read_exact(sock, length)
+
+
+def upload_result(sock, expected_type):
+    body = response(sock, expected_type)
+    if len(body) < 27:
+        raise AssertionError("Short upload result")
+    success, file_id, transfer_id, offset, size = struct.unpack(">BQQQH", body[:27])
+    if len(body) != 27 + size:
+        raise AssertionError("Invalid upload result length")
+    return success, file_id, transfer_id, offset, body[27:].decode("utf-8")
+
+
+def wait_for(port, process):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("Process exited during startup")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError("Process did not start")
+
+
+class UploadIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        for tool in ("g++", "redis-server", "redis-cli"):
+            if not shutil.which(tool):
+                raise unittest.SkipTest("Missing tool: " + tool)
+        cls.temp = tempfile.TemporaryDirectory(prefix="chat-upload-test-")
+        cls.root = pathlib.Path(cls.temp.name)
+        cls.redis_port = available_port()
+        cls.server_port = available_port()
+        while cls.server_port == cls.redis_port:
+            cls.server_port = available_port()
+        for name in ("main.cpp", "HandleClientMessage.cpp", "HandleClientMessage.h",
+                     "SendServerMessage.cpp", "SendServerMessage.h"):
+            data = (SOURCE / name).read_bytes()
+            if name == "HandleClientMessage.cpp":
+                old = b'"127.0.0.1", 6379'
+                if old not in data:
+                    raise RuntimeError("Could not substitute isolated Redis port")
+                data = data.replace(old, ('"127.0.0.1", %d' % cls.redis_port).encode())
+            (cls.root / name).write_bytes(data)
+        cls.binary = cls.root / "server"
+        subprocess.run(["g++", "-std=c++11", str(cls.root / "main.cpp"),
+                        str(cls.root / "HandleClientMessage.cpp"), str(cls.root / "SendServerMessage.cpp"),
+                        "-lhiredis", "-lsodium", "-o", str(cls.binary)], check=True)
+        cls.redis = subprocess.Popen(["redis-server", "--bind", "127.0.0.1", "--port", str(cls.redis_port),
+                                      "--save", "", "--appendonly", "no", "--dir", str(cls.root)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cls.server = None
+        try:
+            wait_for(cls.redis_port, cls.redis)
+            cls.server = subprocess.Popen([str(cls.binary), str(cls.server_port)], cwd=cls.root,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wait_for(cls.server_port, cls.server)
+            for account in (b"alice", b"bob"):
+                with cls.connect() as sock:
+                    sock.sendall(frame(REGISTER, field(account) + field(b"password123") + field(account)))
+                    if response(sock, REGISTER) != b"\x01":
+                        raise AssertionError("Could not register test user")
+        except BaseException:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        for process in (getattr(cls, "server", None), getattr(cls, "redis", None)):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+        if hasattr(cls, "temp"):
+            cls.temp.cleanup()
+
+    @classmethod
+    def connect(cls):
+        return socket.create_connection(("127.0.0.1", cls.server_port), timeout=3)
+
+    def login(self, account):
+        sock = self.connect()
+        sock.sendall(frame(LOGIN, field(account) + field(b"password123")))
+        self.assertEqual(response(sock, LOGIN), b"\x01")
+        self.addCleanup(sock.close)
+        return sock
+
+    def redis_value(self, *args):
+        return subprocess.check_output(["redis-cli", "-h", "127.0.0.1", "-p", str(self.redis_port),
+                                        "--raw", *args]).rstrip(b"\n")
+
+    def create(self, sock, name, size):
+        sock.sendall(frame(CREATE, struct.pack(">IQ", 1, size) + field(name)))
+        return upload_result(sock, CREATE)
+
+    def test_upload_retry_complete_and_access_control(self):
+        alice, bob = self.login(b"alice"), self.login(b"bob")
+        name = "测试.bin".encode()
+        content = bytes(range(256)) * 300
+        ok, file_id, transfer_id, offset, error = self.create(alice, name, len(content))
+        self.assertEqual((ok, offset, error), (1, 0, ""))
+        self.assertNotEqual(file_id, 0)
+        self.assertNotEqual(transfer_id, 0)
+        temp_file = self.root / "filedata" / (str(file_id) + ".part")
+        self.assertTrue(temp_file.exists())
+        body = struct.pack(">QQ", transfer_id, 0) + content[:65536]
+        bob.sendall(frame(CHUNK, body))
+        self.assertEqual(upload_result(bob, CHUNK_RESULT)[0], 0)
+        alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
+        self.assertEqual(upload_result(alice, FINISH)[0], 0)
+        packet = frame(CHUNK, body)
+        alice.sendall(packet[:5])
+        alice.sendall(packet[5:])
+        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, file_id, transfer_id, 65536))
+        alice.sendall(packet)
+        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, file_id, transfer_id, 65536))
+        alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 0) + b"x" * 65536))
+        self.assertEqual(upload_result(alice, CHUNK_RESULT)[0], 0)
+        self.redis_value("HSET", "chat:transfer:%d" % transfer_id, "nextOffset", "0")
+        alice.sendall(packet)
+        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, file_id, transfer_id, 65536))
+        alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 65537) + b"x"))
+        self.assertEqual(upload_result(alice, CHUNK_RESULT)[0], 0)
+        alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 65536) + content[65536:]))
+        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, file_id, transfer_id, len(content)))
+        alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
+        self.assertEqual(upload_result(alice, FINISH)[:4], (1, file_id, transfer_id, len(content)))
+        self.assertEqual((self.root / "filedata" / str(file_id)).read_bytes(), content)
+        self.assertFalse(temp_file.exists())
+        self.assertEqual(self.redis_value("HGET", "chat:file:%d" % file_id, "status"), b"available")
+        alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
+        self.assertEqual(upload_result(alice, FINISH)[0], 1)
+        alice.sendall(frame(CANCEL, struct.pack(">Q", transfer_id)))
+        self.assertEqual(upload_result(alice, CANCEL)[0], 0)
+
+    def test_cancel_and_distinct_identifiers(self):
+        alice, bob = self.login(b"alice"), self.login(b"bob")
+        a = self.create(alice, b"same.txt", 4)
+        b = self.create(bob, b"same.txt", 4)
+        self.assertEqual((a[0], b[0]), (1, 1))
+        self.assertNotEqual(a[1], b[1])
+        self.assertNotEqual(a[2], b[2])
+        bob.sendall(frame(CANCEL, struct.pack(">Q", a[2])))
+        self.assertEqual(upload_result(bob, CANCEL)[0], 0)
+        alice.sendall(frame(CHUNK, struct.pack(">QQ", a[2], 0) + b"ab"))
+        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, a[1], a[2], 2))
+        alice.sendall(frame(CANCEL, struct.pack(">Q", a[2])))
+        self.assertEqual(upload_result(alice, CANCEL)[0], 1)
+        self.assertFalse((self.root / "filedata" / (str(a[1]) + ".part")).exists())
+        self.assertEqual(self.redis_value("EXISTS", "chat:file:%d" % a[1]), b"0")
+        self.assertEqual(self.redis_value("EXISTS", "chat:transfer:%d" % a[2]), b"0")
+        bob.sendall(frame(CANCEL, struct.pack(">Q", b[2])))
+        self.assertEqual(upload_result(bob, CANCEL)[0], 1)
+
+    def test_validation_zero_length_and_unauthenticated(self):
+        with self.connect() as sock:
+            sock.sendall(frame(CREATE, struct.pack(">IQ", 1, 0) + field(b"x")))
+            self.assertEqual(upload_result(sock, CREATE)[0], 0)
+        alice = self.login(b"alice")
+        for name in (b"", b"../bad", b"bad\\name", b"\xff", b"a" * 256):
+            self.assertEqual(self.create(alice, name, 1)[0], 0)
+        ok, file_id, transfer_id, offset, _ = self.create(alice, b"empty", 0)
+        self.assertEqual((ok, offset), (1, 0))
+        alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
+        self.assertEqual(upload_result(alice, FINISH)[0], 1)
+        self.assertEqual((self.root / "filedata" / str(file_id)).read_bytes(), b"")
+
+    def test_chat_still_works_during_upload(self):
+        alice, bob = self.login(b"alice"), self.login(b"bob")
+        upload = self.create(alice, b"chat.txt", 4)
+        self.assertEqual(upload[0], 1)
+        text = "传输期间聊天".encode()
+        alice.sendall(frame(2, struct.pack(">II", 1, len(text)) + text))
+        body = struct.pack(">I", 1) + field(b"alice") + field(b"alice") + struct.pack(">I", len(text)) + text
+        self.assertEqual(response(bob, 2), body)
+        alice.sendall(frame(CANCEL, struct.pack(">Q", upload[2])))
+        self.assertEqual(upload_result(alice, CANCEL)[0], 1)
+
+    def test_publish_never_overwrites_existing_file(self):
+        alice = self.login(b"alice")
+        created = self.create(alice, b"collision.txt", 1)
+        self.assertEqual(created[0], 1)
+        final_path = self.root / "filedata" / str(created[1])
+        final_path.write_bytes(b"existing")
+        alice.sendall(frame(CHUNK, struct.pack(">QQ", created[2], 0) + b"x"))
+        self.assertEqual(upload_result(alice, CHUNK_RESULT)[0], 1)
+        alice.sendall(frame(FINISH, struct.pack(">Q", created[2])))
+        self.assertEqual(upload_result(alice, FINISH)[0], 0)
+        self.assertEqual(final_path.read_bytes(), b"existing")
+        alice.sendall(frame(CANCEL, struct.pack(">Q", created[2])))
+        self.assertEqual(upload_result(alice, CANCEL)[0], 1)
+        self.assertEqual(final_path.read_bytes(), b"existing")
+
+    def test_invalid_filename_length_closes_connection(self):
+        alice = self.login(b"alice")
+        alice.sendall(frame(CREATE, struct.pack(">IQH", 1, 1, 2) + b"a"))
+        self.assertEqual(alice.recv(1), b"")
+
+    def test_z_redis_unavailable(self):
+        alice = self.login(b"alice")
+        self.redis.terminate()
+        self.redis.wait(timeout=5)
+        result = self.create(alice, b"offline.txt", 1)
+        self.assertEqual(result[0], 0)
+        self.assertIn("Redis", result[4])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

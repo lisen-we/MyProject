@@ -42,6 +42,8 @@ struct FileCancelRequest
 void SendCreateUserRequest();
 void SendLoginRequest();
 void SendGetInfRequest();
+void SendFileUpLoadRequest();
+void SendFileDownLoadRequest();
 bool SendGroupChatRequest(quint32 roomId, const QString& text);
 
 class ClientConnection final : public QObject

@@ -173,3 +173,32 @@ bool SendSelfInformationResponse(int clientFd, int epollFd, bool succeeded, cons
     return QueueClientFrame(clientFd, epollFd,
         reinterpret_cast<const char*>(frame.data()), frame.size());
 }
+
+// 上传结果正文：结果、文件 ID、传输 ID、下一偏移、错误信息长度和 UTF-8 错误信息。
+bool SendFileTransferResult(int clientFd, int epollFd, std::uint16_t type,
+    bool succeeded, const FileTransferResult& result)
+{
+    if (result.errorMessage.size() > 65535)
+        return false;
+    std::vector<unsigned char> frame;
+    auto put16 = [&](std::uint16_t n) { frame.push_back(n >> 8); frame.push_back(n & 0xff); };
+    auto put32 = [&](std::uint32_t n) {
+        frame.push_back(n >> 24); frame.push_back((n >> 16) & 0xff);
+        frame.push_back((n >> 8) & 0xff); frame.push_back(n & 0xff);
+    };
+    auto put64 = [&](std::uint64_t n) {
+        for (int shift = 56; shift >= 0; shift -= 8)
+            frame.push_back(static_cast<unsigned char>(n >> shift));
+    };
+    put32(static_cast<std::uint32_t>(27 + result.errorMessage.size()));
+    put16(ClientProtocolVersion);
+    put16(type);
+    frame.push_back(succeeded ? 1 : 0);
+    put64(result.fileId);
+    put64(result.transferId);
+    put64(result.nextOffset);
+    put16(static_cast<std::uint16_t>(result.errorMessage.size()));
+    frame.insert(frame.end(), result.errorMessage.begin(), result.errorMessage.end());
+    return QueueClientFrame(clientFd, epollFd,
+        reinterpret_cast<const char*>(frame.data()), frame.size());
+}
