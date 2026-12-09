@@ -10,14 +10,9 @@ constexpr quint16 GroupChatMessageType = 0x0002;
 constexpr quint16 FileChunkMessageType = 0x0003;
 constexpr quint16 CreateUserMessageType = 0x0004;
 constexpr quint16 SelfInformationMessageType = 0x0005;
-constexpr quint16 LoginResponseType = LoginMessageType;
-constexpr quint16 GroupChatNotificationType = GroupChatMessageType;
-constexpr quint16 CreateUserResponseType = CreateUserMessageType;
-constexpr quint16 SelfInformationResponseType = SelfInformationMessageType;
 constexpr quint32 MaxMessageBodySize = 256u * 1024u;
 constexpr quint32 MaxFileChunkDataSize = 64u * 1024u;
 
-// File-transfer data models; client-side parsing is not yet implemented.
 struct FileUploadResponse
 {
     bool succeeded = false;

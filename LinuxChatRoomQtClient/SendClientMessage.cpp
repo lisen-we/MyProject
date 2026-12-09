@@ -42,7 +42,7 @@ namespace
         bodyStream.setByteOrder(QDataStream::BigEndian);
         AppendField(bodyStream, account);
         AppendField(bodyStream, password);
-        if (type == CreateUserRequestType)
+        if (type == CreateUserMessageType)
             AppendField(bodyStream, nickname);
         QByteArray frame;
         QDataStream headerStream(&frame, QIODevice::WriteOnly);
@@ -189,8 +189,8 @@ void SendGetInfRequest()
         return;
     }
     connection.profileReady_ = false;
-    connection.pendingRequest_ = SelfInformationRequestType;
-    connection.pendingFrame_ = WrapFrame(SelfInformationRequestType, QByteArray());
+    connection.pendingRequest_ = SelfInformationMessageType;
+    connection.pendingFrame_ = WrapFrame(SelfInformationMessageType, QByteArray());
     connection.requestSent_ = false;
     emit connection.StateChanged();
     connection.WritePendingRequest();
@@ -223,7 +223,7 @@ bool SendGroupChatRequest(quint32 roomId, const QString& text)
     stream.setByteOrder(QDataStream::BigEndian);
     stream << roomId << static_cast<quint32>(bytes.size());
     body.append(bytes);
-    const QByteArray frame = WrapFrame(GroupChatRequestType, body);
+    const QByteArray frame = WrapFrame(GroupChatMessageType, body);
     constexpr qint64 maxQueuedBytes = 4 * 1024 * 1024;
     if (connection.socket_.bytesToWrite() + connection.chatSendBuffer_.size() + frame.size() > maxQueuedBytes)
     {
@@ -304,7 +304,7 @@ void ClientConnection::SendRequest(quint16 requestType)
         return;
     }
     const QString error = ValidateInput(account_, password_, nickname_,
-        requestType == CreateUserRequestType);
+        requestType == CreateUserMessageType);
     if (!error.isEmpty())
     {
         password_.clear();
@@ -312,7 +312,7 @@ void ClientConnection::SendRequest(quint16 requestType)
         return;
     }
     pendingFrame_ = BuildRequest(requestType, account_, password_, nickname_);
-    if (requestType == LoginRequestType)
+    if (requestType == LoginMessageType)
     {
         authenticated_ = false;
         authenticatedAccount_.clear();
@@ -357,9 +357,9 @@ void ClientConnection::WritePendingRequest()
         pendingFrame_.remove(0, static_cast<int>(accepted));
         if (!pendingFrame_.isEmpty()) return;
         requestSent_ = true;
-        emit StatusMessage(pendingRequest_ == SelfInformationRequestType
+        emit StatusMessage(pendingRequest_ == SelfInformationMessageType
             ? QStringLiteral("正在获取个人资料…")
-            : pendingRequest_ == CreateUserRequestType
+            : pendingRequest_ == CreateUserMessageType
                 ? QStringLiteral("注册请求已发送，正在等待服务器响应…")
                 : QStringLiteral("登录请求已发送，正在等待服务器响应…"), false);
     }
@@ -367,10 +367,10 @@ void ClientConnection::WritePendingRequest()
 
 void SendCreateUserRequest()
 {
-    ClientConnection::Instance().SendRequest(CreateUserRequestType);
+    ClientConnection::Instance().SendRequest(CreateUserMessageType);
 }
 
 void SendLoginRequest()
 {
-    ClientConnection::Instance().SendRequest(LoginRequestType);
+    ClientConnection::Instance().SendRequest(LoginMessageType);
 }

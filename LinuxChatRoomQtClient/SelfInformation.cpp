@@ -24,7 +24,7 @@ SelfInformation::SelfInformation(QObject* parent) : QObject(parent)
     connect(&connection, &ClientConnection::RequestFinished,
         this, [this](quint16 type, bool succeeded)
     {
-        if (type == SelfInformationRequestType && !succeeded)
+        if (type == SelfInformationMessageType && !succeeded)
         {
             loading_ = false;
             ready_ = false;

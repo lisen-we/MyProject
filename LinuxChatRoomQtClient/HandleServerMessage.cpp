@@ -77,12 +77,12 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
     const quint32 bodySize = qFromBigEndian<quint32>(bytes);
     const quint16 version = qFromBigEndian<quint16>(bytes + 4);
     const quint16 type = qFromBigEndian<quint16>(bytes + 6);
-    const bool authResponse = type == CreateUserResponseType || type == LoginResponseType;
+    const bool authResponse = type == CreateUserMessageType || type == LoginMessageType;
     if (version != MessageProtocolVersion || bodySize > MaxMessageBodySize ||
         (authResponse && bodySize != 1) ||
-        (type == SelfInformationResponseType && bodySize < 1) ||
-        (type == GroupChatNotificationType && bodySize < 12) ||
-        (!authResponse && type != SelfInformationResponseType && type != GroupChatNotificationType))
+        (type == SelfInformationMessageType && bodySize < 1) ||
+        (type == GroupChatMessageType && bodySize < 12) ||
+        (!authResponse && type != SelfInformationMessageType && type != GroupChatMessageType))
     {
         error = QStringLiteral("服务器响应的版本、类型或长度不符合当前协议。");
         return ResponseReadResult::Invalid;
@@ -97,7 +97,7 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
     const char* body = buffer.constData() + headerSize;
     switch (type)
     {
-    case GroupChatNotificationType:
+    case GroupChatMessageType:
     {
         BodyReader reader(body, static_cast<int>(bodySize));
         quint32 textLength = 0;
@@ -109,15 +109,15 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
             reader.ReadText(parsed.groupChat.text, textLength, MaxMessageBodySize) && reader.AtEnd();
         break;
     }
-    case LoginResponseType:
-    case CreateUserResponseType:
+    case LoginMessageType:
+    case CreateUserMessageType:
     {
         const unsigned char result = static_cast<unsigned char>(body[0]);
         parsed.succeeded = result == 1;
         valid = result <= 1 && bodySize == 1;
         break;
     }
-    case SelfInformationResponseType:
+    case SelfInformationMessageType:
     {
         const unsigned char result = static_cast<unsigned char>(body[0]);
         parsed.succeeded = result == 1;
@@ -162,7 +162,7 @@ void ClientConnection::ReadServerMessages()
             FailConnection(error);
             return;
         }
-        if (response.type == GroupChatNotificationType)
+        if (response.type == GroupChatMessageType)
         {
             if (!IsAuthenticated())
             {
@@ -178,19 +178,19 @@ void ClientConnection::ReadServerMessages()
             return;
         }
         const quint16 completedRequest = pendingRequest_;
-        if (completedRequest == SelfInformationRequestType && response.succeeded &&
+        if (completedRequest == SelfInformationMessageType && response.succeeded &&
             response.profile.account != authenticatedAccount_)
         {
             FailConnection(QStringLiteral("服务器返回的个人资料与登录账号不一致。"));
             return;
         }
         ResetRequest();
-        if (completedRequest == LoginRequestType)
+        if (completedRequest == LoginMessageType)
         {
             authenticated_ = response.succeeded;
             authenticatedAccount_ = response.succeeded ? account_ : QString();
         }
-        else if (completedRequest == SelfInformationRequestType)
+        else if (completedRequest == SelfInformationMessageType)
         {
             profileReady_ = response.succeeded;
             if (response.succeeded)
@@ -201,11 +201,11 @@ void ClientConnection::ReadServerMessages()
         }
         emit StateChanged();
         QString statusMessage;
-        if (completedRequest == SelfInformationRequestType)
+        if (completedRequest == SelfInformationMessageType)
             statusMessage = response.succeeded
                 ? QStringLiteral("个人资料已加载，可以开始聊天。")
                 : QStringLiteral("个人资料查询失败，请重试。");
-        else if (completedRequest == CreateUserRequestType)
+        else if (completedRequest == CreateUserMessageType)
             statusMessage = response.succeeded
                 ? QStringLiteral("注册成功，请使用新账号登录。")
                 : QStringLiteral("注册失败：账号可能已存在，或服务器暂时无法处理。");

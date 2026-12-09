@@ -169,11 +169,11 @@ private slots:
             buffer.append(registration.mid(split));
             buffer.append(login);
             QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
-            QCOMPARE(response.type, CreateUserResponseType);
+            QCOMPARE(response.type, CreateUserMessageType);
             QVERIFY(response.succeeded);
             QCOMPARE(buffer, login);
             QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
-            QCOMPARE(response.type, LoginResponseType);
+            QCOMPARE(response.type, LoginMessageType);
             QVERIFY(!response.succeeded);
             QVERIFY(buffer.isEmpty());
         }

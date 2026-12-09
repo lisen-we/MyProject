@@ -7,11 +7,6 @@
 #include <QtCore/QTimer>
 #include <QtNetwork/QTcpSocket>
 
-constexpr quint16 LoginRequestType = LoginMessageType;
-constexpr quint16 CreateUserRequestType = CreateUserMessageType;
-constexpr quint16 SelfInformationRequestType = SelfInformationMessageType;
-constexpr quint16 GroupChatRequestType = GroupChatMessageType;
-
 // File-transfer data models; fields must be serialized before transmission.
 struct FileUploadRequest
 {

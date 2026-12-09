@@ -1,5 +1,6 @@
 ﻿#include <cstdio>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <arpa/inet.h>
 #include <sys/epoll.h>
 #include <cerrno>
@@ -226,5 +227,28 @@ int main(int argc, char* argv[])
         port = static_cast<std::uint16_t>(value);
     }
 
+    const char* storageDir = "filedata";
+    if (mkdir(storageDir, 0750) == -1)
+    {
+        if (errno != EEXIST)
+        {
+            std::perror("mkdir filedata");
+            return 1;
+        }
+
+        struct stat info{};
+        if (stat(storageDir, &info) == -1)
+        {
+            std::perror("stat filedata");
+            return 1;
+        }
+        if (!S_ISDIR(info.st_mode))
+        {
+            std::cerr << storageDir << " already exists but is not a directory." << std::endl;
+            return 1;
+        }
+    }
+
+    std::cout << "File storage directory: " << storageDir << std::endl;
     return run_server(port);
 }

@@ -31,13 +31,13 @@ LoginPage::LoginPage(QWidget* parent)
         ui_->confirmPassword->clear();
         if (!succeeded)
             return;
-        if (type == CreateUserRequestType)
+        if (type == CreateUserMessageType)
         {
             ui_->loginAccount->setText(pendingAccount_);
             ui_->authTabs->setCurrentIndex(0);
             ui_->loginPassword->setFocus();
         }
-        else if (type == LoginRequestType)
+        else if (type == LoginMessageType)
         {
             emit LoginSucceeded();
         }
