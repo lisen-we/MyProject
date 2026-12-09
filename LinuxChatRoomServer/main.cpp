@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <sys/epoll.h>
 #include <cerrno>
+#include <cstdint>
 #include <unistd.h>
 #include <cstring>
 #include <string>
@@ -15,10 +16,10 @@
 namespace
 {
     constexpr int maxClientCount = 100;
-    constexpr int serverport = 9527;
+    constexpr std::uint16_t defaultPort = 9527;
     // 注册响应沿用 8 字节消息头，正文 1 字节：1 成功，0 失败。
 
-    void run_server()
+    int run_server(std::uint16_t port)
     {
         int server_socket, client_socket;
         sockaddr_in server_addr{}, client_addr{};
@@ -26,12 +27,28 @@ namespace
         int permissionEnable = 1;
 
         server_socket = socket(PF_INET, SOCK_STREAM, 0);
+        if (server_socket == -1)
+        {
+            std::perror("socket");
+            return 1;
+        }
         setsockopt(server_socket, SOL_SOCKET, SO_REUSEADDR, &permissionEnable, sizeof(permissionEnable));
         server_addr.sin_family = AF_INET;
         server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        server_addr.sin_port = htons(serverport);
-        bind(server_socket, (sockaddr*)&server_addr, sizeof(server_addr));
-        listen(server_socket, maxClientCount);
+        server_addr.sin_port = htons(port);
+        if (bind(server_socket, (sockaddr*)&server_addr, sizeof(server_addr)) == -1)
+        {
+            std::perror("bind");
+            close(server_socket);
+            return 1;
+        }
+        if (listen(server_socket, maxClientCount) == -1)
+        {
+            std::perror("listen");
+            close(server_socket);
+            return 1;
+        }
+        std::cout << "Server listening on port " << port << std::endl;
         //epoll逻辑
         epoll_event listen_event{};
         const int epfd = epoll_create1(EPOLL_CLOEXEC);
@@ -163,10 +180,51 @@ namespace
                 }
             }
         }
+        close(epfd);
+        close(server_socket);
+        return 0;
     }
 }//namespace
-int main()
+int main(int argc, char* argv[])
 {
-    run_server();
-    return 0;
+    std::uint16_t port = defaultPort;
+    if (argc > 2)
+    {
+        std::cerr << "Usage: " << argv[0] << " [port]" << std::endl;
+        return 1;
+    }
+
+    if (argc == 2)
+    {
+        const std::string input = argv[1];
+        unsigned int value = 0;
+        if (input.empty())
+        {
+            std::cerr << "Port must be a number from 1 to 65535." << std::endl;
+            return 1;
+        }
+
+        for (char ch : input)
+        {
+            if (ch < '0' || ch > '9')
+            {
+                std::cerr << "Port must be a number from 1 to 65535." << std::endl;
+                return 1;
+            }
+            value = value * 10 + static_cast<unsigned int>(ch - '0');
+            if (value > 65535)
+            {
+                std::cerr << "Port must be a number from 1 to 65535." << std::endl;
+                return 1;
+            }
+        }
+        if (value == 0)
+        {
+            std::cerr << "Port must be a number from 1 to 65535." << std::endl;
+            return 1;
+        }
+        port = static_cast<std::uint16_t>(value);
+    }
+
+    return run_server(port);
 }
