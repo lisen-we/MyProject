@@ -12,6 +12,38 @@ constexpr quint16 CreateUserRequestType = CreateUserMessageType;
 constexpr quint16 SelfInformationRequestType = SelfInformationMessageType;
 constexpr quint16 GroupChatRequestType = GroupChatMessageType;
 
+// File-transfer data models; fields must be serialized before transmission.
+struct FileUploadRequest
+{
+    quint32 roomId = 0;
+    QString fileName;
+    quint64 fileSize = 0;
+};
+
+// The existing file-chunk body is transfer ID, byte offset, then raw bytes.
+struct FileUploadChunk
+{
+    quint64 transferId = 0;
+    quint64 offset = 0;
+    QByteArray data;
+};
+
+struct FileUploadCompleteRequest
+{
+    quint64 transferId = 0;
+};
+
+struct FileDownloadRequest
+{
+    quint64 transferId = 0;
+    quint64 offset = 0;
+};
+
+struct FileCancelRequest
+{
+    quint64 transferId = 0;
+};
+
 void SendCreateUserRequest();
 void SendLoginRequest();
 void SendGetInfRequest();

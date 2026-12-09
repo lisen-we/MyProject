@@ -15,6 +15,39 @@ constexpr quint16 GroupChatNotificationType = GroupChatMessageType;
 constexpr quint16 CreateUserResponseType = CreateUserMessageType;
 constexpr quint16 SelfInformationResponseType = SelfInformationMessageType;
 constexpr quint32 MaxMessageBodySize = 256u * 1024u;
+constexpr quint32 MaxFileChunkDataSize = 64u * 1024u;
+
+// File-transfer data models; client-side parsing is not yet implemented.
+struct FileUploadResponse
+{
+    bool succeeded = false;
+    quint64 transferId = 0;
+};
+
+struct FileAvailableNotification
+{
+    quint64 transferId = 0;
+    quint32 roomId = 0;
+    QString senderAccount;
+    QString senderNickname;
+    QString fileName;
+    quint64 fileSize = 0;
+};
+
+struct FileDownloadChunk
+{
+    quint64 transferId = 0;
+    quint64 offset = 0;
+    QByteArray data;
+};
+
+struct FileTransferStatus
+{
+    quint64 transferId = 0;
+    bool succeeded = false;
+    quint64 nextOffset = 0;
+    QString errorMessage;
+};
 
 struct GroupChatMessage
 {

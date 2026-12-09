@@ -1,7 +1,40 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 struct UserProfile;
+
+// 文件传输数据模型；不能直接发送结构体内存。
+struct FileUploadResponse
+{
+    bool succeeded = false;
+    std::uint64_t transferId = 0;
+};
+
+struct FileAvailableNotification
+{
+    std::uint64_t transferId = 0;
+    std::uint32_t roomId = 0;
+    std::string senderAccount;
+    std::string senderNickname;
+    std::string fileName;
+    std::uint64_t fileSize = 0;
+};
+
+struct FileDownloadChunk
+{
+    std::uint64_t transferId = 0;
+    std::uint64_t offset = 0;
+    std::vector<std::uint8_t> data;
+};
+
+struct FileTransferStatus
+{
+    std::uint64_t transferId = 0;
+    bool succeeded = false;
+    std::uint64_t nextOffset = 0;
+    std::string errorMessage;
+};
 
 bool SendCreateUserResponse(int clientFd, int epollFd, bool registered);
 bool SendUserLoginResponse(int clientFd, int epollFd, bool loggedIn);

@@ -64,6 +64,32 @@ struct FileChunkBody
     std::vector<std::uint8_t> data;
 };
 
+// 文件传输数据模型；除已有分块外，报文格式和解析尚未实现。
+struct FileUploadRequest
+{
+    std::uint32_t roomId = 0;
+    std::string fileName;
+    std::uint64_t fileSize = 0;
+};
+
+using FileUploadChunk = FileChunkBody;
+
+struct FileUploadCompleteRequest
+{
+    std::uint64_t transferId = 0;
+};
+
+struct FileDownloadRequest
+{
+    std::uint64_t transferId = 0;
+    std::uint64_t offset = 0;
+};
+
+struct FileCancelRequest
+{
+    std::uint64_t transferId = 0;
+};
+
 // 根据 header.type 读取对应的正文成员，其他成员保持默认值。
 struct ParsedClientMessage
 {
