@@ -11,8 +11,9 @@ import time
 import unittest
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1]
-VERSION = 2
-LOGIN, REGISTER, CHUNK, CREATE, FINISH, CHUNK_RESULT, CANCEL = 1, 4, 3, 6, 7, 9, 10
+VERSION = 3
+LOGIN, CHAT, REGISTER, SELF = 0x08, 0x10, 0x20, 0x28
+CREATE, CHUNK, FINISH, CANCEL = 0x19, 0x1A, 0x1B, 0x1C
 
 
 def available_port():
@@ -22,7 +23,7 @@ def available_port():
 
 
 def frame(kind, body=b""):
-    return struct.pack(">IHH", len(body), VERSION, kind) + body
+    return struct.pack(">IHB", len(body), VERSION, kind) + body
 
 
 def field(value):
@@ -40,7 +41,7 @@ def read_exact(sock, size):
 
 
 def response(sock, expected_type):
-    length, version, kind = struct.unpack(">IHH", read_exact(sock, 8))
+    length, version, kind = struct.unpack(">IHB", read_exact(sock, 7))
     if (version, kind) != (VERSION, expected_type):
         raise AssertionError((version, kind, expected_type))
     return read_exact(sock, length)
@@ -140,6 +141,48 @@ class UploadIntegrationTests(unittest.TestCase):
         sock.sendall(frame(CREATE, struct.pack(">IQ", 1, size) + field(name)))
         return upload_result(sock, CREATE)
 
+    def test_protocol_v3_fragmented_header_and_coalesced_frames(self):
+        packet = frame(SELF)
+        for split in range(1, 7):
+            with self.subTest(split=split), self.connect() as sock:
+                sock.sendall(packet[:split])
+                sock.settimeout(0.1)
+                with self.assertRaises(socket.timeout):
+                    sock.recv(1)
+                sock.settimeout(3)
+                sock.sendall(packet[split:] + packet)
+                self.assertEqual(response(sock, SELF), b"\x00")
+                self.assertEqual(response(sock, SELF), b"\x00")
+
+    def test_protocol_v3_partial_login_body_and_profile(self):
+        with self.connect() as sock:
+            packet = frame(LOGIN, field(b"alice") + field(b"password123"))
+            sock.sendall(packet[:9])
+            sock.settimeout(0.1)
+            with self.assertRaises(socket.timeout):
+                sock.recv(1)
+            sock.settimeout(3)
+            sock.sendall(packet[9:] + frame(SELF))
+            self.assertEqual(response(sock, LOGIN), b"\x01")
+            profile = b"\x01" + struct.pack(">I", 1) + field(b"alice") + field(b"alice")
+            self.assertEqual(response(sock, SELF), profile)
+
+    def test_protocol_v3_rejects_unsupported_versions(self):
+        packets = [struct.pack(">IHB", 0, version, SELF) for version in (2, 4)]
+        # An actual v2 frame has an eight-byte header and the old message type.
+        packets.append(struct.pack(">IHH", 0, 2, 5))
+        for packet in packets:
+            with self.subTest(packet=packet.hex()), self.connect() as sock:
+                sock.sendall(packet)
+                self.assertEqual(sock.recv(1), b"")
+
+    def test_protocol_v3_rejects_unknown_categories_and_operations(self):
+        # Unknown categories, nonzero basic operations, and undefined file operations.
+        for kind in (0x00, 0x30, 0xF8, 0x09, 0x11, 0x21, 0x29, 0x18, 0x1D, 0x1E, 0x1F):
+            with self.subTest(kind=kind), self.connect() as sock:
+                sock.sendall(frame(kind))
+                self.assertEqual(sock.recv(1), b"")
+
     def test_upload_retry_complete_and_access_control(self):
         alice, bob = self.login(b"alice"), self.login(b"bob")
         name = "测试.bin".encode()
@@ -152,24 +195,24 @@ class UploadIntegrationTests(unittest.TestCase):
         self.assertTrue(temp_file.exists())
         body = struct.pack(">QQ", transfer_id, 0) + content[:65536]
         bob.sendall(frame(CHUNK, body))
-        self.assertEqual(upload_result(bob, CHUNK_RESULT)[0], 0)
+        self.assertEqual(upload_result(bob, CHUNK)[0], 0)
         alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
         self.assertEqual(upload_result(alice, FINISH)[0], 0)
         packet = frame(CHUNK, body)
         alice.sendall(packet[:5])
         alice.sendall(packet[5:])
-        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, file_id, transfer_id, 65536))
+        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, file_id, transfer_id, 65536))
         alice.sendall(packet)
-        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, file_id, transfer_id, 65536))
+        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, file_id, transfer_id, 65536))
         alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 0) + b"x" * 65536))
-        self.assertEqual(upload_result(alice, CHUNK_RESULT)[0], 0)
+        self.assertEqual(upload_result(alice, CHUNK)[0], 0)
         self.redis_value("HSET", "chat:transfer:%d" % transfer_id, "nextOffset", "0")
         alice.sendall(packet)
-        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, file_id, transfer_id, 65536))
+        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, file_id, transfer_id, 65536))
         alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 65537) + b"x"))
-        self.assertEqual(upload_result(alice, CHUNK_RESULT)[0], 0)
+        self.assertEqual(upload_result(alice, CHUNK)[0], 0)
         alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 65536) + content[65536:]))
-        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, file_id, transfer_id, len(content)))
+        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, file_id, transfer_id, len(content)))
         alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
         self.assertEqual(upload_result(alice, FINISH)[:4], (1, file_id, transfer_id, len(content)))
         self.assertEqual((self.root / "filedata" / str(file_id)).read_bytes(), content)
@@ -190,7 +233,7 @@ class UploadIntegrationTests(unittest.TestCase):
         bob.sendall(frame(CANCEL, struct.pack(">Q", a[2])))
         self.assertEqual(upload_result(bob, CANCEL)[0], 0)
         alice.sendall(frame(CHUNK, struct.pack(">QQ", a[2], 0) + b"ab"))
-        self.assertEqual(upload_result(alice, CHUNK_RESULT)[:4], (1, a[1], a[2], 2))
+        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, a[1], a[2], 2))
         alice.sendall(frame(CANCEL, struct.pack(">Q", a[2])))
         self.assertEqual(upload_result(alice, CANCEL)[0], 1)
         self.assertFalse((self.root / "filedata" / (str(a[1]) + ".part")).exists())
@@ -217,9 +260,9 @@ class UploadIntegrationTests(unittest.TestCase):
         upload = self.create(alice, b"chat.txt", 4)
         self.assertEqual(upload[0], 1)
         text = "传输期间聊天".encode()
-        alice.sendall(frame(2, struct.pack(">II", 1, len(text)) + text))
+        alice.sendall(frame(CHAT, struct.pack(">II", 1, len(text)) + text))
         body = struct.pack(">I", 1) + field(b"alice") + field(b"alice") + struct.pack(">I", len(text)) + text
-        self.assertEqual(response(bob, 2), body)
+        self.assertEqual(response(bob, CHAT), body)
         alice.sendall(frame(CANCEL, struct.pack(">Q", upload[2])))
         self.assertEqual(upload_result(alice, CANCEL)[0], 1)
 
@@ -230,7 +273,7 @@ class UploadIntegrationTests(unittest.TestCase):
         final_path = self.root / "filedata" / str(created[1])
         final_path.write_bytes(b"existing")
         alice.sendall(frame(CHUNK, struct.pack(">QQ", created[2], 0) + b"x"))
-        self.assertEqual(upload_result(alice, CHUNK_RESULT)[0], 1)
+        self.assertEqual(upload_result(alice, CHUNK)[0], 1)
         alice.sendall(frame(FINISH, struct.pack(">Q", created[2])))
         self.assertEqual(upload_result(alice, FINISH)[0], 0)
         self.assertEqual(final_path.read_bytes(), b"existing")

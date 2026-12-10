@@ -17,21 +17,20 @@
 
 std::unordered_map<int, clientSession> sessions;
 
-constexpr int clientMessageHeaderLength = 8;
 bool AppendClientMessage(int client_fd,char* message,int size)
 {
 	if (message == nullptr || size <= 0)
 		return false;
 	clientSession &buffer = sessions.at(client_fd);
 	buffer.receiveBuffer.append(message,size);
-	if (buffer.receiveBuffer.length() < clientMessageHeaderLength)
+	if (buffer.receiveBuffer.length() < ClientMessageHeaderSize)
 	{
 		return false;
 	}
 	std::uint32_t bufferLeft8;
 	std::memcpy(&bufferLeft8, buffer.receiveBuffer.data(), 4);
 	int dataLength = ntohl(bufferLeft8);
-	return buffer.receiveBuffer.length()- clientMessageHeaderLength >= dataLength;
+	return buffer.receiveBuffer.length()- ClientMessageHeaderSize >= dataLength;
 }
 namespace
 {
@@ -109,7 +108,7 @@ bool ProcessClientMessage(int client_fd)
     parsed.header.bodyLength = ReadBigEndian<std::uint32_t>(buffer.data());
     parsed.header.version = ReadBigEndian<std::uint16_t>(buffer.data() + 4);
     parsed.header.type = static_cast<ClientCommandType>(
-        ReadBigEndian<std::uint16_t>(buffer.data() + 6));
+        static_cast<std::uint8_t>(buffer[6]));
 
     if (parsed.header.version != ClientProtocolVersion)
         throw std::runtime_error("Unsupported protocol version");
@@ -292,7 +291,6 @@ bool HandleQueryRequest(int client_fd, const ParsedClientMessage& parsed, UserPr
     sessions.at(client_fd).nickname = profile.nickname;
     return true;
 }
-
 bool HandleLoginRequest(const ParsedClientMessage& parsed)
 {
     const auto& user = parsed.login;

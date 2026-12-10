@@ -4,6 +4,7 @@
 #include <vector>
 struct UserProfile;
 struct FileTransferResult;
+enum class ClientCommandType : std::uint8_t;
 
 // 文件传输数据模型；不能直接发送结构体内存。
 struct FileUploadResponse
@@ -44,5 +45,5 @@ bool SendSelfInformationResponse(int clientFd, int epollFd, bool succeeded, cons
 bool FlushClientSendBuffer(int clientFd, int epollFd);
 bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
     const std::string& account, const std::string& nickname, const std::string& text);
-bool SendFileTransferResult(int clientFd, int epollFd, std::uint16_t type,
+bool SendFileTransferResult(int clientFd, int epollFd, ClientCommandType type,
     bool succeeded, const FileTransferResult& result);

@@ -75,7 +75,7 @@ bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
 {
     const std::uint32_t bodyLength = static_cast<std::uint32_t>(
         4 + 2 + account.size() + 2 + nickname.size() + 4 + text.size());
-    const std::uint16_t type = static_cast<std::uint16_t>(ClientCommandType::GroupChatRequest);
+    const std::uint8_t type = static_cast<std::uint8_t>(ClientCommandType::GroupChatRequest);
     const std::uint16_t accountLength = static_cast<std::uint16_t>(account.size());
     const std::uint16_t nicknameLength = static_cast<std::uint16_t>(nickname.size());
     const std::uint32_t textLength = static_cast<std::uint32_t>(text.size());
@@ -88,8 +88,7 @@ bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
         static_cast<unsigned char>(bodyLength & 0xff),
         static_cast<unsigned char>(ClientProtocolVersion >> 8),
         static_cast<unsigned char>(ClientProtocolVersion & 0xff),
-        static_cast<unsigned char>(type >> 8),
-        static_cast<unsigned char>(type & 0xff),
+        type,
         static_cast<unsigned char>(roomId >> 24),
         static_cast<unsigned char>(roomId >> 16),
         static_cast<unsigned char>(roomId >> 8),
@@ -122,13 +121,12 @@ bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
 
 bool SendCreateUserResponse(int clientFd, int epollFd, bool registered)
 {
-    const std::uint16_t type = static_cast<std::uint16_t>(ClientCommandType::CreateUserRequest);
+    const std::uint8_t type = static_cast<std::uint8_t>(ClientCommandType::CreateUserRequest);
     const unsigned char frame[] = {
         0, 0, 0, 1,  // 正文长度
         static_cast<unsigned char>(ClientProtocolVersion >> 8),
         static_cast<unsigned char>(ClientProtocolVersion & 0xff),
-        static_cast<unsigned char>(type >> 8),
-        static_cast<unsigned char>(type & 0xff),  // 注册响应类型
+        type,  // 注册响应类型
         static_cast<unsigned char>(registered ? 1 : 0)
     };
     return QueueClientFrame(clientFd, epollFd,
@@ -137,11 +135,11 @@ bool SendCreateUserResponse(int clientFd, int epollFd, bool registered)
 bool SendUserLoginResponse(int clientFd, int epollFd, bool loggedIn)
 {
     // 消息头：正文长度 1、协议版本和登录响应类型。
-    const std::uint16_t type = static_cast<std::uint16_t>(ClientCommandType::LoginRequest);
+    const std::uint8_t type = static_cast<std::uint8_t>(ClientCommandType::LoginRequest);
     const unsigned char frame[] = {0, 0, 0, 1,
         static_cast<unsigned char>(ClientProtocolVersion >> 8),
         static_cast<unsigned char>(ClientProtocolVersion & 0xff),
-        static_cast<unsigned char>(type >> 8), static_cast<unsigned char>(type & 0xff),
+        type,
         static_cast<unsigned char>(loggedIn ? 1 : 0)};
     return QueueClientFrame(clientFd, epollFd,
         reinterpret_cast<const char*>(frame), sizeof(frame));
@@ -160,7 +158,7 @@ bool SendSelfInformationResponse(int clientFd, int epollFd, bool succeeded, cons
         : 1;
     put32(bodySize);
     put16(ClientProtocolVersion);
-    put16(static_cast<std::uint16_t>(ClientCommandType::SelfInformationRequest));
+    frame.push_back(static_cast<std::uint8_t>(ClientCommandType::SelfInformationRequest));
     frame.push_back(succeeded ? 1 : 0);
     if (succeeded)
     {
@@ -175,7 +173,7 @@ bool SendSelfInformationResponse(int clientFd, int epollFd, bool succeeded, cons
 }
 
 // 上传结果正文：结果、文件 ID、传输 ID、下一偏移、错误信息长度和 UTF-8 错误信息。
-bool SendFileTransferResult(int clientFd, int epollFd, std::uint16_t type,
+bool SendFileTransferResult(int clientFd, int epollFd, ClientCommandType type,
     bool succeeded, const FileTransferResult& result)
 {
     if (result.errorMessage.size() > 65535)
@@ -192,7 +190,7 @@ bool SendFileTransferResult(int clientFd, int epollFd, std::uint16_t type,
     };
     put32(static_cast<std::uint32_t>(27 + result.errorMessage.size()));
     put16(ClientProtocolVersion);
-    put16(type);
+    frame.push_back(static_cast<std::uint8_t>(type));
     frame.push_back(succeeded ? 1 : 0);
     put64(result.fileId);
     put64(result.transferId);

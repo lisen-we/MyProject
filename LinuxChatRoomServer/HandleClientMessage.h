@@ -5,28 +5,66 @@
 #include <cstdint>
 #include <vector>
 
-// 网络整数使用大端序，文本使用 UTF-8 编码。
-enum class ClientCommandType : std::uint16_t
+// 类型字节的高 5 位表示类别，低 3 位表示操作；文本使用 UTF-8 编码。
+enum class ClientMessageCategory : std::uint8_t
 {
-    LoginRequest = 1,
-    GroupChatRequest = 2,
-    FileChunk = 3,
-    CreateUserRequest = 4,
-    SelfInformationRequest = 5,
-    FileUploadRequest = 6,
-    FileUploadComplete = 7,
-    FileChunkResult = 9,
-    FileUploadCancel = 10
+    Login = 1,
+    GroupChat = 2,
+    FileTransfer = 3,
+    CreateUser = 4,
+    SelfInformation = 5
 };
 
-constexpr std::uint16_t ClientProtocolVersion = 2;
-constexpr std::size_t ClientMessageHeaderSize = 8;
+enum class FileUploadOperation : std::uint8_t
+{
+    Create = 1,
+    Chunk = 2,
+    Complete = 3,
+    Cancel = 4
+};
+
+// 仅用于已定义的类别和操作：类别范围 0..31，操作范围 0..7。
+constexpr std::uint8_t EncodeClientCommandType(ClientMessageCategory category,
+    std::uint8_t operation = 0)
+{
+    return static_cast<std::uint8_t>((static_cast<std::uint8_t>(category) << 3) | operation);
+}
+
+enum class ClientCommandType : std::uint8_t
+{
+    LoginRequest = EncodeClientCommandType(ClientMessageCategory::Login),
+    GroupChatRequest = EncodeClientCommandType(ClientMessageCategory::GroupChat),
+    FileUploadRequest = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
+        static_cast<std::uint8_t>(FileUploadOperation::Create)),
+    FileChunk = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
+        static_cast<std::uint8_t>(FileUploadOperation::Chunk)),
+    FileUploadComplete = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
+        static_cast<std::uint8_t>(FileUploadOperation::Complete)),
+    FileUploadCancel = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
+        static_cast<std::uint8_t>(FileUploadOperation::Cancel)),
+    CreateUserRequest = EncodeClientCommandType(ClientMessageCategory::CreateUser),
+    SelfInformationRequest = EncodeClientCommandType(ClientMessageCategory::SelfInformation)
+};
+
+constexpr ClientMessageCategory GetClientMessageCategory(ClientCommandType type)
+{
+    return static_cast<ClientMessageCategory>(static_cast<std::uint8_t>(type) >> 3);
+}
+
+constexpr std::uint8_t GetClientMessageOperation(ClientCommandType type)
+{
+    return static_cast<std::uint8_t>(type) & 0x07;
+}
+
+constexpr std::uint16_t ClientProtocolVersion = 3;
+constexpr std::size_t ClientMessageHeaderSize = 7;
 constexpr std::uint32_t MaxClientMessageBodySize = 256u * 1024u;
 constexpr std::uint32_t DefaultChatRoomId = 1;
 constexpr std::size_t MaxFileChunkDataSize = 64u * 1024u;
 
-// 消息头布局：正文长度（4 字节）、版本（2 字节）、类型（2 字节）。
-// 正文长度不包含 8 字节消息头。
+// 消息头布局：正文长度（4 字节）、版本（2 字节）、类别及操作（1 字节）。
+// 多字节整数使用大端序，正文长度不包含 7 字节消息头。
+// 请求和响应共用类型字节，通过传输方向和正文格式区分。
 // 结构体只保存解析结果，不能直接发送其内存。
 struct ClientMessageHeader
 {
@@ -92,15 +130,6 @@ struct FileDownloadRequest
 struct FileCancelRequest
 {
     std::uint64_t transferId = 0;
-};
-
-// 内部处理阶段，不代表已定义的网络消息类型。
-enum class FileUploadOperation
-{
-    Create,
-    Chunk,
-    Complete,
-    Cancel
 };
 
 struct FileTransferResult

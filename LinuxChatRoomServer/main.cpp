@@ -18,7 +18,7 @@ namespace
 {
     constexpr int maxClientCount = 100;
     constexpr std::uint16_t defaultPort = 9527;
-    // 注册响应沿用 8 字节消息头，正文 1 字节：1 成功，0 失败。
+    // 注册响应使用 7 字节消息头，正文 1 字节：1 成功，0 失败。
 
     int run_server(std::uint16_t port)
     {
@@ -165,29 +165,18 @@ namespace
                                     case ClientCommandType::FileUploadComplete:
                                     case ClientCommandType::FileUploadCancel:
                                     {
-                                        FileUploadOperation operation = FileUploadOperation::Create;
-                                        ClientCommandType responseType = parsed.header.type;
-                                        if (parsed.header.type == ClientCommandType::FileChunk)
-                                        {
-                                            operation = FileUploadOperation::Chunk;
-                                            responseType = ClientCommandType::FileChunkResult;
-                                        }
-                                        else if (parsed.header.type == ClientCommandType::FileUploadComplete)
-                                            operation = FileUploadOperation::Complete;
-                                        else if (parsed.header.type == ClientCommandType::FileUploadCancel)
-                                            operation = FileUploadOperation::Cancel;
+                                        const FileUploadOperation operation = static_cast<FileUploadOperation>(
+                                            GetClientMessageOperation(parsed.header.type));
                                         FileTransferResult fileResult;
                                         const bool succeeded = HandleFileSendRequest(ready_fd, operation, parsed, fileResult);
                                         if (!succeeded)
                                             std::cout << "File upload request from fd = " << ready_fd
                                                       << " failed: " << fileResult.errorMessage << std::endl;
                                         if (!SendFileTransferResult(ready_fd, epfd,
-                                            static_cast<std::uint16_t>(responseType), succeeded, fileResult))
+                                            parsed.header.type, succeeded, fileResult))
                                             throw std::runtime_error("Failed to send file upload response");
                                         break;
                                     }
-                                    case ClientCommandType::FileChunkResult:
-                                        throw std::runtime_error("Unexpected server-only message type");
                                     }
                                 }
                                 continue;
