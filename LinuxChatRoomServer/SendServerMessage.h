@@ -47,3 +47,5 @@ bool SendGroupChatMessage(int clientFd, int epollFd, std::uint32_t roomId,
     const std::string& account, const std::string& nickname, const std::string& text);
 bool SendFileTransferResult(int clientFd, int epollFd, ClientCommandType type,
     bool succeeded, const FileTransferResult& result);
+bool SendFileDownloadResponse(int clientFd, int epollFd, bool succeeded,
+    const FileTransferResult& result);

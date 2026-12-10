@@ -142,6 +142,7 @@ namespace
                                         session.account = loggedIn ? parsed.login.account : std::string();
                                         session.roomId = loggedIn ? DefaultChatRoomId : 0;
                                         session.nickname.clear();
+                                        session.download.reset();
                                         if (!SendUserLoginResponse(ready_fd, epfd, loggedIn))
                                             throw std::runtime_error("Failed to send login response");
                                         break;
@@ -168,15 +169,31 @@ namespace
                                         const FileUploadOperation operation = static_cast<FileUploadOperation>(
                                             GetClientMessageOperation(parsed.header.type));
                                         FileTransferResult fileResult;
-                                        const bool succeeded = HandleFileSendRequest(ready_fd, operation, parsed, fileResult);
+                                        const bool cancelDownload = parsed.header.type == ClientCommandType::FileUploadCancel &&
+                                            IsFileDownloadTask(ready_fd, parsed.fileCancel.transferId);
+                                        const bool succeeded = cancelDownload
+                                            ? HandleFileDownLoadRequest(ready_fd, FileDownloadOperation::Cancel, parsed, fileResult)
+                                            : HandleFileSendRequest(ready_fd, operation, parsed, fileResult);
                                         if (!succeeded)
-                                            std::cout << "File upload request from fd = " << ready_fd
+                                            std::cout << "File transfer request from fd = " << ready_fd
                                                       << " failed: " << fileResult.errorMessage << std::endl;
                                         if (!SendFileTransferResult(ready_fd, epfd,
                                             parsed.header.type, succeeded, fileResult))
                                             throw std::runtime_error("Failed to send file upload response");
                                         break;
                                     }
+                                    case ClientCommandType::FileDownloadRequest:
+                                    {
+                                        FileTransferResult fileResult;
+                                        const bool succeeded = HandleFileDownLoadRequest(ready_fd,
+                                            FileDownloadOperation::Request, parsed, fileResult);
+                                        if (!SendFileDownloadResponse(ready_fd, epfd, succeeded, fileResult))
+                                            throw std::runtime_error("Failed to send file download response");
+                                        break;
+                                    }
+                                    case ClientCommandType::FileDownloadChunk:
+                                    case ClientCommandType::FileDownloadComplete:
+                                        throw std::runtime_error("Unexpected server-only download message");
                                     }
                                 }
                                 continue;

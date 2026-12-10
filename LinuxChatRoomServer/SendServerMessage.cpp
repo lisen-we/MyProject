@@ -12,6 +12,74 @@ namespace
     // 限制每个慢客户端积压的数据量，防止无限增长。
     constexpr std::size_t MaxPendingSendBytes = 4u * 1024u * 1024u;
 
+    void Put16(std::vector<unsigned char>& bytes, std::uint16_t value)
+    {
+        bytes.push_back(static_cast<unsigned char>(value >> 8));
+        bytes.push_back(static_cast<unsigned char>(value));
+    }
+
+    void Put32(std::vector<unsigned char>& bytes, std::uint32_t value)
+    {
+        for (int shift = 24; shift >= 0; shift -= 8)
+            bytes.push_back(static_cast<unsigned char>(value >> shift));
+    }
+
+    void Put64(std::vector<unsigned char>& bytes, std::uint64_t value)
+    {
+        for (int shift = 56; shift >= 0; shift -= 8)
+            bytes.push_back(static_cast<unsigned char>(value >> shift));
+    }
+
+    void PutHeader(std::vector<unsigned char>& frame, std::uint32_t bodySize, ClientCommandType type)
+    {
+        Put32(frame, bodySize);
+        Put16(frame, ClientProtocolVersion);
+        frame.push_back(static_cast<std::uint8_t>(type));
+    }
+
+    bool BuildFileTransferResult(std::vector<unsigned char>& frame, ClientCommandType type,
+        bool succeeded, const FileTransferResult& result)
+    {
+        if (result.errorMessage.size() > 65535) return false;
+        PutHeader(frame, static_cast<std::uint32_t>(27 + result.errorMessage.size()), type);
+        frame.push_back(succeeded ? 1 : 0);
+        Put64(frame, result.fileId);
+        Put64(frame, result.transferId);
+        Put64(frame, result.nextOffset);
+        Put16(frame, static_cast<std::uint16_t>(result.errorMessage.size()));
+        frame.insert(frame.end(), result.errorMessage.begin(), result.errorMessage.end());
+        return true;
+    }
+
+    bool PrepareNextDownloadFrame(int clientFd, std::string& buffer)
+    {
+        ParsedClientMessage parsed;
+        parsed.header.type = ClientCommandType::FileDownloadChunk;
+        FileTransferResult result;
+        bool succeeded = HandleFileDownLoadRequest(clientFd, FileDownloadOperation::Chunk, parsed, result);
+        std::vector<unsigned char> frame;
+        if (succeeded && !result.data.empty())
+        {
+            PutHeader(frame, static_cast<std::uint32_t>(16 + result.data.size()),
+                ClientCommandType::FileDownloadChunk);
+            Put64(frame, result.transferId);
+            Put64(frame, result.offset);
+            frame.insert(frame.end(), result.data.begin(), result.data.end());
+        }
+        else
+        {
+            if (succeeded)
+            {
+                parsed.header.type = ClientCommandType::FileDownloadComplete;
+                succeeded = HandleFileDownLoadRequest(clientFd, FileDownloadOperation::Complete, parsed, result);
+            }
+            if (!BuildFileTransferResult(frame, ClientCommandType::FileDownloadComplete, succeeded, result))
+                return false;
+        }
+        buffer.assign(reinterpret_cast<const char*>(frame.data()), frame.size());
+        return true;
+    }
+
     bool QueueClientFrame(int clientFd, int epollFd, const char* data, std::size_t size)
     {
         auto it = sessions.find(clientFd);
@@ -54,11 +122,17 @@ bool FlushClientSendBuffer(int clientFd, int epollFd)
             return false;
     }
     // 发送缓冲区中是否还有未发送数据
-    const bool pending = session.sendOffset < session.sendBuffer.size();
+    bool pending = session.sendOffset < session.sendBuffer.size();
     if (!pending)
     {
         session.sendBuffer.clear();
         session.sendOffset = 0;
+        // 每轮最多准备一个分块，避免整份文件占满队列或长期占用事件循环。
+        if (session.download)
+        {
+            if (!PrepareNextDownloadFrame(clientFd, session.sendBuffer)) return false;
+            pending = true;
+        }
     }
     epoll_event event{};
     event.data.fd = clientFd;
@@ -176,26 +250,27 @@ bool SendSelfInformationResponse(int clientFd, int epollFd, bool succeeded, cons
 bool SendFileTransferResult(int clientFd, int epollFd, ClientCommandType type,
     bool succeeded, const FileTransferResult& result)
 {
-    if (result.errorMessage.size() > 65535)
-        return false;
     std::vector<unsigned char> frame;
-    auto put16 = [&](std::uint16_t n) { frame.push_back(n >> 8); frame.push_back(n & 0xff); };
-    auto put32 = [&](std::uint32_t n) {
-        frame.push_back(n >> 24); frame.push_back((n >> 16) & 0xff);
-        frame.push_back((n >> 8) & 0xff); frame.push_back(n & 0xff);
-    };
-    auto put64 = [&](std::uint64_t n) {
-        for (int shift = 56; shift >= 0; shift -= 8)
-            frame.push_back(static_cast<unsigned char>(n >> shift));
-    };
-    put32(static_cast<std::uint32_t>(27 + result.errorMessage.size()));
-    put16(ClientProtocolVersion);
-    frame.push_back(static_cast<std::uint8_t>(type));
+    if (!BuildFileTransferResult(frame, type, succeeded, result)) return false;
+    return QueueClientFrame(clientFd, epollFd,
+        reinterpret_cast<const char*>(frame.data()), frame.size());
+}
+
+bool SendFileDownloadResponse(int clientFd, int epollFd, bool succeeded,
+    const FileTransferResult& result)
+{
+    if (result.fileName.size() > 255 || result.errorMessage.size() > 65535) return false;
+    std::vector<unsigned char> frame;
+    PutHeader(frame, static_cast<std::uint32_t>(37 + result.fileName.size() + result.errorMessage.size()),
+        ClientCommandType::FileDownloadRequest);
     frame.push_back(succeeded ? 1 : 0);
-    put64(result.fileId);
-    put64(result.transferId);
-    put64(result.nextOffset);
-    put16(static_cast<std::uint16_t>(result.errorMessage.size()));
+    Put64(frame, result.fileId);
+    Put64(frame, result.transferId);
+    Put64(frame, result.fileSize);
+    Put64(frame, result.nextOffset);
+    Put16(frame, static_cast<std::uint16_t>(result.fileName.size()));
+    frame.insert(frame.end(), result.fileName.begin(), result.fileName.end());
+    Put16(frame, static_cast<std::uint16_t>(result.errorMessage.size()));
     frame.insert(frame.end(), result.errorMessage.begin(), result.errorMessage.end());
     return QueueClientFrame(clientFd, epollFd,
         reinterpret_cast<const char*>(frame.data()), frame.size());

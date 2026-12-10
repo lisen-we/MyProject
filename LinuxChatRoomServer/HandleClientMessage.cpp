@@ -17,6 +17,23 @@
 
 std::unordered_map<int, clientSession> sessions;
 
+struct FileDownloadTask
+{
+    int fd = -1;
+    std::uint64_t fileId = 0;
+    std::uint64_t transferId = 0;
+    std::uint64_t fileSize = 0;
+    std::uint64_t nextOffset = 0;
+    std::uint32_t roomId = 0;
+    std::string account;
+    std::string fileName;
+
+    ~FileDownloadTask()
+    {
+        if (fd >= 0) close(fd);
+    }
+};
+
 bool AppendClientMessage(int client_fd,char* message,int size)
 {
 	if (message == nullptr || size <= 0)
@@ -139,6 +156,10 @@ bool ProcessClientMessage(int client_fd)
         if (bodySize < 14)
             throw std::runtime_error("File upload request is too short");
         break;
+    case ClientCommandType::FileDownloadRequest:
+        if (bodySize != 16)
+            throw std::runtime_error("Invalid file download request size");
+        break;
     case ClientCommandType::FileUploadComplete:
     case ClientCommandType::FileUploadCancel:
         if (bodySize != 8)
@@ -227,6 +248,10 @@ bool ProcessClientMessage(int client_fd)
     }
     case ClientCommandType::FileUploadComplete:
         parsed.fileUploadComplete.transferId = ReadBigEndian<std::uint64_t>(body);
+        break;
+    case ClientCommandType::FileDownloadRequest:
+        parsed.fileDownload.fileId = ReadBigEndian<std::uint64_t>(body);
+        parsed.fileDownload.offset = ReadBigEndian<std::uint64_t>(body + 8);
         break;
     case ClientCommandType::FileUploadCancel:
         parsed.fileCancel.transferId = ReadBigEndian<std::uint64_t>(body);
@@ -419,6 +444,14 @@ namespace
         return "filedata/" + std::to_string(fileId) + (temporary ? ".part" : "");
     }
 
+    bool IsActiveDownloadTransferId(std::uint64_t transferId)
+    {
+        for (const auto& entry : sessions)
+            if (entry.second.download && entry.second.download->transferId == transferId)
+                return true;
+        return false;
+    }
+
     bool LoadUploadRecord(redisContext* context, std::uint64_t transferId,
         UploadRecord& record, FileTransferResult& result)
     {
@@ -521,7 +554,8 @@ namespace
             std::uint64_t fileId = 0, transferId = 0;
             randombytes_buf(&fileId, sizeof(fileId));
             randombytes_buf(&transferId, sizeof(transferId));
-            if (fileId == 0 || transferId == 0 || fileId == transferId) continue;
+            if (fileId == 0 || transferId == 0 || fileId == transferId ||
+                IsActiveDownloadTransferId(transferId)) continue;
             const std::string temporary = UploadPath(fileId, true);
             const std::string finalPath = UploadPath(fileId, false);
             struct stat info{};
@@ -833,6 +867,237 @@ bool HandleFileSendRequest(int clientFd, FileUploadOperation operation,
         result.errorMessage = "Unknown file upload operation";
         return false;
     }
+}
+namespace
+{
+    void DescribeDownload(const FileDownloadTask& task, FileTransferResult& result)
+    {
+        result.fileId = task.fileId;
+        result.transferId = task.transferId;
+        result.nextOffset = task.nextOffset;
+        result.fileSize = task.fileSize;
+        result.fileName = task.fileName;
+        result.offset = task.nextOffset;
+    }
+
+    bool CheckDownloadFile(const FileDownloadTask& task, FileTransferResult& result)
+    {
+        struct stat info{};
+        if (fstat(task.fd, &info) == -1 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
+            static_cast<std::uint64_t>(info.st_size) != task.fileSize)
+        {
+            result.errorMessage = "Download file is missing, changed, or invalid";
+            return false;
+        }
+        return true;
+    }
+
+    bool StartDownloadTask(clientSession& session, const FileDownloadRequest& request,
+        FileTransferResult& result)
+    {
+        result.fileId = request.fileId;
+        if (session.download)
+        {
+            result.errorMessage = "A download is already active on this connection";
+            return false;
+        }
+        if (request.fileId == 0)
+        {
+            result.errorMessage = "Invalid download file ID";
+            return false;
+        }
+        RedisConnection context = OpenUploadRedis();
+        if (!context)
+        {
+            result.errorMessage = "Could not connect to Redis";
+            return false;
+        }
+        const std::string key = UploadFileKey(request.fileId);
+        RedisResponse reply(static_cast<redisReply*>(redisCommand(context.get(),
+            "HMGET %b fileId room name size status", key.data(), key.size())), &freeReplyObject);
+        if (!reply || reply->type != REDIS_REPLY_ARRAY || reply->elements != 5)
+        {
+            result.errorMessage = "Could not read file metadata from Redis";
+            return false;
+        }
+        for (std::size_t i = 0; i < reply->elements; ++i)
+        {
+            if (!reply->element[i] || reply->element[i]->type != REDIS_REPLY_STRING || !reply->element[i]->str)
+            {
+                result.errorMessage = "File does not exist or its metadata is invalid";
+                return false;
+            }
+        }
+        auto field = [&](std::size_t i) {
+            return std::string(reply->element[i]->str, reply->element[i]->len);
+        };
+        std::uint64_t storedFileId = 0, roomId = 0, fileSize = 0;
+        const std::string fileName = field(2);
+        if (!ParseUploadNumber(field(0), storedFileId) || storedFileId != request.fileId ||
+            !ParseUploadNumber(field(1), roomId) || !ParseUploadNumber(field(3), fileSize) ||
+            fileSize > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) ||
+            fileName.empty() || fileName.size() > 255 || !IsValidUtf8(fileName))
+        {
+            result.errorMessage = "File metadata is invalid";
+            return false;
+        }
+        if (roomId != session.roomId || field(4) != "available")
+        {
+            result.errorMessage = "File is not available to this room";
+            return false;
+        }
+        if (request.offset > fileSize)
+        {
+            result.errorMessage = "Download offset exceeds file size";
+            return false;
+        }
+        std::shared_ptr<FileDownloadTask> task(new FileDownloadTask);
+        task->fileId = request.fileId;
+        task->fileSize = fileSize;
+        task->nextOffset = request.offset;
+        task->roomId = session.roomId;
+        task->account = session.account;
+        task->fileName = fileName;
+        // 非阻塞打开可避免异常路径为 FIFO 时阻塞事件循环。
+        task->fd = open(UploadPath(request.fileId, false).c_str(),
+            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (task->fd == -1 || !CheckDownloadFile(*task, result))
+        {
+            if (result.errorMessage.empty()) result.errorMessage = "Could not open download file";
+            return false;
+        }
+        if (sodium_init() < 0)
+        {
+            result.errorMessage = "Could not initialize download ID generation";
+            return false;
+        }
+        for (int attempt = 0; attempt < 16; ++attempt)
+        {
+            std::uint64_t transferId = 0;
+            randombytes_buf(&transferId, sizeof(transferId));
+            if (transferId == 0 || transferId == task->fileId) continue;
+            if (IsActiveDownloadTransferId(transferId)) continue;
+            const std::string transferKey = UploadTransferKey(transferId);
+            RedisResponse existing(static_cast<redisReply*>(redisCommand(context.get(),
+                "EXISTS %b", transferKey.data(), transferKey.size())), &freeReplyObject);
+            if (!existing || existing->type != REDIS_REPLY_INTEGER)
+            {
+                result.errorMessage = "Could not check download ID in Redis";
+                return false;
+            }
+            if (existing->integer != 0) continue;
+            task->transferId = transferId;
+            DescribeDownload(*task, result);
+            session.download = std::move(task);
+            return true;
+        }
+        result.errorMessage = "Could not allocate an unused download ID";
+        return false;
+    }
+
+    bool ReadDownloadChunk(FileDownloadTask& task, FileTransferResult& result)
+    {
+        if (!CheckDownloadFile(task, result)) return false;
+        const std::uint64_t remaining = task.fileSize - task.nextOffset;
+        const std::size_t size = static_cast<std::size_t>(remaining > MaxFileChunkDataSize
+            ? MaxFileChunkDataSize : remaining);
+        result.data.resize(size);
+        std::size_t received = 0;
+        while (received < size)
+        {
+            const ssize_t count = pread(task.fd, result.data.data() + received, size - received,
+                static_cast<off_t>(task.nextOffset + received));
+            if (count > 0) received += static_cast<std::size_t>(count);
+            else if (count < 0 && errno == EINTR) continue;
+            else
+            {
+                result.data.clear();
+                result.errorMessage = "Could not read download chunk";
+                return false;
+            }
+        }
+        task.nextOffset += size;
+        result.nextOffset = task.nextOffset;
+        return true;
+    }
+
+    bool FinishDownloadTask(const FileDownloadTask& task, FileTransferResult& result)
+    {
+        if (task.nextOffset != task.fileSize)
+        {
+            result.errorMessage = "Download is not complete";
+            return false;
+        }
+        return CheckDownloadFile(task, result);
+    }
+}
+
+bool IsFileDownloadTask(int clientFd, std::uint64_t transferId)
+{
+    const auto it = sessions.find(clientFd);
+    return it != sessions.end() && it->second.download && it->second.download->transferId == transferId;
+}
+
+bool HandleFileDownLoadRequest(int clientFd, FileDownloadOperation operation,
+    const ParsedClientMessage& parsed, FileTransferResult& result)
+{
+    result = FileTransferResult{};
+    const auto it = sessions.find(clientFd);
+    if (it == sessions.end() || !it->second.loggedIn || it->second.account.empty() || it->second.roomId == 0)
+    {
+        if (it != sessions.end()) it->second.download.reset();
+        result.errorMessage = "Client is not authenticated";
+        return false;
+    }
+    clientSession& session = it->second;
+    switch (operation)
+    {
+    case FileDownloadOperation::Request:
+        if (parsed.header.type != ClientCommandType::FileDownloadRequest)
+        {
+            result.errorMessage = "Invalid file download request type";
+            return false;
+        }
+        return StartDownloadTask(session, parsed.fileDownload, result);
+    case FileDownloadOperation::Chunk:
+    case FileDownloadOperation::Complete:
+    case FileDownloadOperation::Cancel:
+        break;
+    default:
+        result.errorMessage = "Unknown file download operation";
+        return false;
+    }
+    const ClientCommandType expectedType = operation == FileDownloadOperation::Chunk
+        ? ClientCommandType::FileDownloadChunk : operation == FileDownloadOperation::Complete
+        ? ClientCommandType::FileDownloadComplete : ClientCommandType::FileUploadCancel;
+    if (parsed.header.type != expectedType || !session.download)
+    {
+        result.errorMessage = "Invalid download operation or missing download task";
+        return false;
+    }
+    FileDownloadTask& task = *session.download;
+    if (task.account != session.account || task.roomId != session.roomId)
+    {
+        session.download.reset();
+        result.errorMessage = "Download task is not accessible to this session";
+        return false;
+    }
+    DescribeDownload(task, result);
+    if (operation == FileDownloadOperation::Cancel)
+    {
+        if (parsed.fileCancel.transferId != task.transferId)
+        {
+            result.errorMessage = "Download task ID does not match";
+            return false;
+        }
+        session.download.reset();
+        return true;
+    }
+    const bool succeeded = operation == FileDownloadOperation::Chunk
+        ? ReadDownloadChunk(task, result) : FinishDownloadTask(task, result);
+    if (!succeeded || operation == FileDownloadOperation::Complete)
+        session.download.reset();
+    return succeeded;
 }
 bool HandleCreateUserRequest(const ParsedClientMessage& parsed)
 {

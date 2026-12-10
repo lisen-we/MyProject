@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <memory>
 
 // 类型字节的高 5 位表示类别，低 3 位表示操作；文本使用 UTF-8 编码。
 enum class ClientMessageCategory : std::uint8_t
@@ -21,6 +22,14 @@ enum class FileUploadOperation : std::uint8_t
     Chunk = 2,
     Complete = 3,
     Cancel = 4
+};
+
+enum class FileDownloadOperation : std::uint8_t
+{
+    Cancel = 4,
+    Request = 5,
+    Chunk = 6,
+    Complete = 7
 };
 
 // 仅用于已定义的类别和操作：类别范围 0..31，操作范围 0..7。
@@ -42,6 +51,12 @@ enum class ClientCommandType : std::uint8_t
         static_cast<std::uint8_t>(FileUploadOperation::Complete)),
     FileUploadCancel = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
         static_cast<std::uint8_t>(FileUploadOperation::Cancel)),
+    FileDownloadRequest = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
+        static_cast<std::uint8_t>(FileDownloadOperation::Request)), // 0x1D
+    FileDownloadChunk = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
+        static_cast<std::uint8_t>(FileDownloadOperation::Chunk)), // 0x1E
+    FileDownloadComplete = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
+        static_cast<std::uint8_t>(FileDownloadOperation::Complete)), // 0x1F
     CreateUserRequest = EncodeClientCommandType(ClientMessageCategory::CreateUser),
     SelfInformationRequest = EncodeClientCommandType(ClientMessageCategory::SelfInformation)
 };
@@ -123,7 +138,7 @@ struct FileUploadCompleteRequest
 
 struct FileDownloadRequest
 {
-    std::uint64_t transferId = 0;
+    std::uint64_t fileId = 0;
     std::uint64_t offset = 0;
 };
 
@@ -138,6 +153,11 @@ struct FileTransferResult
     std::uint64_t transferId = 0;
     std::uint64_t nextOffset = 0;
     std::string errorMessage;
+    // 下载响应和分块使用的字段；上传响应的网络格式保持不变。
+    std::uint64_t fileSize = 0;
+    std::string fileName;
+    std::uint64_t offset = 0;
+    std::vector<std::uint8_t> data;
 };
 
 // 根据 header.type 读取对应的正文成员，其他成员保持默认值。
@@ -150,6 +170,7 @@ struct ParsedClientMessage
     FileChunkBody fileChunk;
     FileUploadRequest fileUpload;
     FileUploadCompleteRequest fileUploadComplete;
+    FileDownloadRequest fileDownload;
     FileCancelRequest fileCancel;
 };
 
@@ -159,6 +180,8 @@ struct UserProfile
     std::string account;
     std::string nickname;
 };
+
+struct FileDownloadTask;
 
 struct clientSession
 {
@@ -171,6 +194,8 @@ struct clientSession
     std::size_t sendOffset = 0;
     // 每次成功解析后覆盖；业务层应在下一次解析前处理或复制该结果。
     ParsedClientMessage parsedMessage;
+    // 任务持有文件句柄；连接清理时自动释放。
+    std::shared_ptr<FileDownloadTask> download;
 	clientSession()
 	{
 		receiveBuffer.reserve(4 * 1024);
@@ -184,4 +209,7 @@ bool HandleLoginRequest(const ParsedClientMessage& parsed);
 bool HandleChatRequest(int clientFd, int epollFd, const ParsedClientMessage& parsed);
 bool HandleFileSendRequest(int clientFd, FileUploadOperation operation,
     const ParsedClientMessage& parsed, FileTransferResult& result);
+bool HandleFileDownLoadRequest(int clientFd, FileDownloadOperation operation,
+    const ParsedClientMessage& parsed, FileTransferResult& result);
+bool IsFileDownloadTask(int clientFd, std::uint64_t transferId);
 bool HandleQueryRequest(int client_fd, const ParsedClientMessage& parsed, UserProfile& profile);
