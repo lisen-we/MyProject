@@ -440,7 +440,7 @@ QPushButton:disabled { color: #9aa5ad; background: #e9edf0; border-color: #e4e8e
            </widget>
           </item>
           <item>
-           <layout class="QHBoxLayout" name="sendLayout" stretch="1,0">
+            <layout class="QHBoxLayout" name="sendLayout" stretch="1,0,0,0,0">
             <item>
              <widget class="QLabel" name="keyboardHint">
               <property name="text">
@@ -452,6 +452,21 @@ QPushButton:disabled { color: #9aa5ad; background: #e9edf0; border-color: #e4e8e
               <property name="styleSheet">
                <string>font-size: 11px; color: #a1aab2;</string>
               </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="uploadButton">
+              <property name="text"><string>上传文件</string></property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="downloadButton">
+              <property name="text"><string>下载文件</string></property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="cancelTransferButton">
+              <property name="text"><string>取消传输</string></property>
              </widget>
             </item>
             <item>

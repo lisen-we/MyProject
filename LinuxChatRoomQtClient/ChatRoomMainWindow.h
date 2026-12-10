@@ -28,6 +28,8 @@ protected:
 private:
     void RefreshState();
     void SendMessage();
+    void UploadFile();
+    void DownloadFile();
     void ReceiveMessage(const GroupChatMessage& message);
     void AppendMessage(const GroupChatMessage& message, bool outgoing);
     void RelayoutMessages();

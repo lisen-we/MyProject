@@ -5,6 +5,8 @@
 #include "SelfInformation.h"
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QScopedPointer>
+#include <QtCore/QTemporaryDir>
+#include <QtCore/QFile>
 #include <QtGui/QInputMethodEvent>
 #include <QtGui/QTextCursor>
 #include <QtNetwork/QTcpServer>
@@ -211,6 +213,164 @@ private slots:
         QVERIFY(!client.IsConnecting());
         QCOMPARE(messages.size(), 2);
         QVERIFY(messages.last().at(1).toBool());
+    }
+
+    void uploadFileThroughProtocol()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString path = temp.filePath(QStringLiteral("upload.bin"));
+        QFile source(path);
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        const QByteArray data(65536 + 17, 'x');
+        QCOMPARE(source.write(data), qint64(data.size()));
+        source.close();
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        QVERIFY(client.StartFileUpload(path, 1));
+        QByteArray create;
+        Put32(create, 1);
+        Put64(create, data.size());
+        PutText(create, QStringLiteral("upload.bin"));
+        const QByteArray request = Frame(ClientCommandType::FileUploadRequest, create);
+        QCOMPARE(mock.Take(request.size()), request);
+        mock.Reply(Frame(ClientCommandType::FileUploadRequest, TransferBody(true, 1001, 2001, 0)));
+        QByteArray chunk;
+        Put64(chunk, 2001); Put64(chunk, 0); chunk.append(data.left(65536));
+        QByteArray expected = Frame(ClientCommandType::FileChunk, chunk);
+        QCOMPARE(mock.Take(expected.size()), expected);
+        mock.Reply(Frame(ClientCommandType::FileChunk, TransferBody(true, 1001, 2001, 65536)));
+        chunk.clear(); Put64(chunk, 2001); Put64(chunk, 65536); chunk.append(data.mid(65536));
+        expected = Frame(ClientCommandType::FileChunk, chunk);
+        QCOMPARE(mock.Take(expected.size()), expected);
+        mock.Reply(Frame(ClientCommandType::FileChunk, TransferBody(true, 1001, 2001, data.size())));
+        QByteArray finish; Put64(finish, 2001);
+        expected = Frame(ClientCommandType::FileUploadComplete, finish);
+        QCOMPARE(mock.Take(expected.size()), expected);
+        mock.Reply(Frame(ClientCommandType::FileUploadComplete, TransferBody(true, 1001, 2001, data.size())));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(finished.at(0).at(0).toBool());
+        QCOMPARE(finished.at(0).at(2).toULongLong(), quint64(1001));
+        QVERIFY(!client.IsFileTransferActive());
+    }
+
+    void downloadFileThroughProtocol()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString path = temp.filePath(QStringLiteral("download.bin"));
+        QFile target(path);
+        QVERIFY(target.open(QIODevice::WriteOnly));
+        QCOMPARE(target.write("old"), qint64(3));
+        target.close();
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        QVERIFY(client.StartFileDownload(1001, path));
+        QByteArray requestBody; Put64(requestBody, 1001); Put64(requestBody, 0);
+        const QByteArray request = Frame(ClientCommandType::FileDownloadRequest, requestBody);
+        QCOMPARE(mock.Take(request.size()), request);
+        mock.Reply(Frame(ClientCommandType::FileDownloadRequest, DownloadBody()) +
+            DownloadChunkFrame() + Frame(ClientCommandType::FileDownloadComplete, TransferBody()));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(finished.at(0).at(0).toBool());
+        QVERIFY(target.open(QIODevice::ReadOnly));
+        QCOMPARE(target.readAll(), QByteArray::fromHex("00ff01"));
+        target.close();
+    }
+
+    void rejectedDownloadPreservesExistingFile()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        const QString path = temp.filePath(QStringLiteral("existing.bin"));
+        QFile target(path);
+        QVERIFY(target.open(QIODevice::WriteOnly));
+        QCOMPARE(target.write("old"), qint64(3));
+        target.close();
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        QVERIFY(client.StartFileDownload(1001, path));
+        QByteArray body; Put64(body, 1001); Put64(body, 0);
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileDownloadRequest, body).size()),
+                 Frame(ClientCommandType::FileDownloadRequest, body));
+        mock.Reply(Frame(ClientCommandType::FileDownloadRequest, DownloadBody(false, 0, 0, QString(), QStringLiteral("无权限"))));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(!finished.at(0).at(0).toBool());
+        QVERIFY(target.open(QIODevice::ReadOnly));
+        QCOMPARE(target.readAll(), QByteArray("old"));
+        target.close();
+        QVERIFY(client.StartFileDownload(1001, path));
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileDownloadRequest, body).size()),
+                 Frame(ClientCommandType::FileDownloadRequest, body));
+        mock.Reply(Frame(ClientCommandType::FileDownloadRequest, DownloadBody()) +
+            DownloadChunkFrame() + Frame(ClientCommandType::FileDownloadComplete, TransferBody()));
+        QTRY_COMPARE(finished.size(), 2);
+        QVERIFY(finished.at(1).at(0).toBool());
+        QVERIFY(target.open(QIODevice::ReadOnly));
+        QCOMPARE(target.readAll(), QByteArray::fromHex("00ff01"));
+        target.close();
+    }
+
+    void cancelUploadAfterCreate()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        QFile source(temp.filePath("upload.bin"));
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        QCOMPARE(source.write("abc"), qint64(3));
+        source.close();
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        QVERIFY(client.StartFileUpload(source.fileName(), 1));
+        QByteArray create; Put32(create, 1); Put64(create, 3); PutText(create, "upload.bin");
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileUploadRequest, create).size()),
+                 Frame(ClientCommandType::FileUploadRequest, create));
+        client.CancelFileTransfer();
+        mock.Reply(Frame(ClientCommandType::FileUploadRequest, TransferBody(true, 1001, 2001, 0)));
+        QByteArray cancel; Put64(cancel, 2001);
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileUploadCancel, cancel).size()),
+                 Frame(ClientCommandType::FileUploadCancel, cancel));
+        mock.Reply(Frame(ClientCommandType::FileUploadCancel, TransferBody(true, 1001, 2001, 0)));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(!finished.at(0).at(0).toBool());
+        QVERIFY(!client.IsFileTransferActive());
+    }
+
+    void invalidDownloadChunkPreservesDestination()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        const QString path = temp.filePath("existing.bin");
+        QFile target(path);
+        QVERIFY(target.open(QIODevice::WriteOnly));
+        QCOMPARE(target.write("old"), qint64(3));
+        target.close();
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        QVERIFY(client.StartFileDownload(1001, path));
+        QByteArray request; Put64(request, 1001); Put64(request, 0);
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileDownloadRequest, request).size()),
+                 Frame(ClientCommandType::FileDownloadRequest, request));
+        mock.Reply(Frame(ClientCommandType::FileDownloadRequest, DownloadBody()) +
+                   DownloadChunkFrame(2001, 1));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(!finished.at(0).at(0).toBool());
+        QVERIFY(!client.IsConnected());
+        QVERIFY(target.open(QIODevice::ReadOnly));
+        QCOMPARE(target.readAll(), QByteArray("old"));
+        target.close();
     }
 
     void fragmentedAndCoalescedResponses()

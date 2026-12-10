@@ -5,6 +5,8 @@
 #include <QtCore/QObject>
 #include <QtCore/QString>
 #include <QtCore/QTimer>
+#include <QtCore/QFile>
+#include <QtCore/QSaveFile>
 #include <QtNetwork/QTcpSocket>
 
 // File-transfer data models; fields must be serialized before transmission.
@@ -30,7 +32,7 @@ struct FileUploadCompleteRequest
 
 struct FileDownloadRequest
 {
-    quint64 transferId = 0;
+    quint64 fileId = 0;
     quint64 offset = 0;
 };
 
@@ -62,6 +64,10 @@ public:
     bool IsBusy() const;
     bool IsAuthenticated() const;
     QString AuthenticatedAccount() const;
+    bool StartFileUpload(const QString& path, quint32 roomId);
+    bool StartFileDownload(quint64 fileId, const QString& path);
+    void CancelFileTransfer();
+    bool IsFileTransferActive() const;
 
 signals:
     void StateChanged();
@@ -72,6 +78,8 @@ signals:
     void FileTransferResultReceived(ClientCommandType type, const FileTransferStatus& result);
     void FileDownloadResponseReceived(const FileDownloadResponse& response);
     void FileDownloadChunkReceived(const FileDownloadChunk& chunk);
+    void FileTransferProgress(quint64 completed, quint64 total);
+    void FileTransferFinished(bool succeeded, bool upload, quint64 fileId, const QString& name, const QString& message);
 
 private:
     explicit ClientConnection(QObject* parent);
@@ -85,6 +93,16 @@ private:
     void ResetRequest();
     void FailConnection(const QString& message);
     void ResetSession();
+    bool QueueFileFrame(ClientCommandType type, const QByteArray& body);
+    void OnFileTransferResult(ClientCommandType type, const FileTransferStatus& result);
+    void OnFileDownloadResponse(const FileDownloadResponse& response);
+    void OnFileDownloadChunk(const FileDownloadChunk& chunk);
+    void SendNextUploadChunk();
+    void SendFileCancel();
+    void FinishFileTransfer(bool succeeded, const QString& message);
+    void FailFileProtocol(const QString& message);
+
+    enum class TransferState { Idle, UploadCreate, UploadChunk, UploadComplete, DownloadRequest, DownloadData, Cancel };
 
     QTcpSocket socket_;
     QTimer connectTimer_;
@@ -104,4 +122,16 @@ private:
     QString authenticatedAccount_;
     UserProfile profile_;
     QByteArray chatSendBuffer_;
+    QFile uploadFile_;
+    QSaveFile downloadFile_;
+    QTimer transferTimer_;
+    TransferState transferState_ = TransferState::Idle;
+    bool transferUpload_ = false;
+    bool cancelRequested_ = false;
+    quint64 transferFileId_ = 0;
+    quint64 transferId_ = 0;
+    quint64 transferSize_ = 0;
+    quint64 transferOffset_ = 0;
+    quint64 transferExpectedOffset_ = 0;
+    QString transferName_;
 };

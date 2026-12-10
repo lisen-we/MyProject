@@ -3,6 +3,7 @@
 #include "HandleServerMessage.h"
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDataStream>
+#include <QtCore/QFileInfo>
 
 namespace
 {
@@ -81,6 +82,14 @@ ClientConnection::ClientConnection(QObject* parent)
     socket_.setReadBufferSize(MaxMessageBodySize + MessageHeaderSize);
     connectTimer_.setSingleShot(true);
     responseTimer_.setSingleShot(true);
+    transferTimer_.setSingleShot(true);
+    connect(&transferTimer_, &QTimer::timeout, this, [this]()
+    {
+        FailFileProtocol(QStringLiteral("文件传输超时，连接已关闭。"));
+    });
+    connect(this, &ClientConnection::FileTransferResultReceived, this, &ClientConnection::OnFileTransferResult);
+    connect(this, &ClientConnection::FileDownloadResponseReceived, this, &ClientConnection::OnFileDownloadResponse);
+    connect(this, &ClientConnection::FileDownloadChunkReceived, this, &ClientConnection::OnFileDownloadChunk);
     connect(&connectTimer_, &QTimer::timeout, this, [this]()
     {
         FailConnection(QStringLiteral("连接超时，请检查服务器地址、端口及网络。"));
@@ -268,12 +277,274 @@ void ClientConnection::ResetRequest()
 
 void ClientConnection::ResetSession()
 {
+    if (IsFileTransferActive())
+        FinishFileTransfer(false, QStringLiteral("连接已断开，文件传输中止。"));
     ResetRequest();
     authenticated_ = false;
     authenticatedAccount_.clear();
     profileReady_ = false;
     profile_ = UserProfile();
     chatSendBuffer_.clear();
+}
+
+bool ClientConnection::IsFileTransferActive() const
+{
+    return transferState_ != TransferState::Idle;
+}
+
+bool ClientConnection::QueueFileFrame(ClientCommandType type, const QByteArray& body)
+{
+    if (!IsConnected() || !IsAuthenticated()) return false;
+    const QByteArray frame = WrapFrame(type, body);
+    constexpr qint64 maxQueuedBytes = 4 * 1024 * 1024;
+    if (socket_.bytesToWrite() + chatSendBuffer_.size() + frame.size() > maxQueuedBytes)
+        return false;
+    chatSendBuffer_.append(frame);
+    WritePendingRequest();
+    return IsConnected();
+}
+
+bool ClientConnection::StartFileUpload(const QString& path, quint32 roomId)
+{
+    if (!IsConnected() || !IsAuthenticated() || !profileReady_ || IsBusy() ||
+        IsFileTransferActive() || roomId == 0 || roomId != profile_.roomId)
+        return false;
+    const QFileInfo info(path);
+    const QByteArray name = info.fileName().toUtf8();
+    if (!info.isFile() || name.isEmpty() || name.size() > 255 || name.contains('/') ||
+        name.contains('\\') || name.contains('\0'))
+        return false;
+    uploadFile_.setFileName(path);
+    if (!uploadFile_.open(QIODevice::ReadOnly)) return false;
+    transferUpload_ = true;
+    transferState_ = TransferState::UploadCreate;
+    transferName_ = info.fileName();
+    transferSize_ = static_cast<quint64>(uploadFile_.size());
+    transferOffset_ = transferFileId_ = transferId_ = 0;
+    cancelRequested_ = false;
+    QByteArray body;
+    QDataStream stream(&body, QIODevice::WriteOnly);
+    stream.setByteOrder(QDataStream::BigEndian);
+    stream << roomId << transferSize_ << static_cast<quint16>(name.size());
+    body.append(name);
+    if (!QueueFileFrame(ClientCommandType::FileUploadRequest, body))
+    {
+        FinishFileTransfer(false, QStringLiteral("无法发送上传申请。"));
+        return false;
+    }
+    transferTimer_.start(30000);
+    emit StateChanged();
+    emit FileTransferProgress(0, transferSize_);
+    return true;
+}
+
+bool ClientConnection::StartFileDownload(quint64 fileId, const QString& path)
+{
+    if (!IsConnected() || !IsAuthenticated() || !profileReady_ || IsBusy() ||
+        IsFileTransferActive() || fileId == 0 || path.isEmpty()) return false;
+    downloadFile_.setFileName(path);
+    if (!downloadFile_.open(QIODevice::WriteOnly)) return false;
+    transferUpload_ = false;
+    transferState_ = TransferState::DownloadRequest;
+    transferFileId_ = fileId;
+    transferName_.clear();
+    transferId_ = transferSize_ = transferOffset_ = transferExpectedOffset_ = 0;
+    cancelRequested_ = false;
+    QByteArray body;
+    QDataStream stream(&body, QIODevice::WriteOnly);
+    stream.setByteOrder(QDataStream::BigEndian);
+    stream << fileId << quint64(0);
+    if (!QueueFileFrame(ClientCommandType::FileDownloadRequest, body))
+    {
+        FinishFileTransfer(false, QStringLiteral("无法发送下载申请。"));
+        return false;
+    }
+    transferTimer_.start(30000);
+    emit StateChanged();
+    return true;
+}
+
+void ClientConnection::FinishFileTransfer(bool succeeded, const QString& message)
+{
+    if (!IsFileTransferActive()) return;
+    transferTimer_.stop();
+    uploadFile_.close();
+    if (downloadFile_.isOpen())
+    {
+        downloadFile_.cancelWriting();
+        downloadFile_.commit(); // Discard and close the temporary file before another transfer.
+    }
+    const bool upload = transferUpload_;
+    const quint64 fileId = transferFileId_;
+    const QString name = transferName_;
+    transferState_ = TransferState::Idle;
+    cancelRequested_ = false;
+    emit StateChanged();
+    emit FileTransferFinished(succeeded, upload, fileId, name, message);
+}
+
+void ClientConnection::FailFileProtocol(const QString& message)
+{
+    FinishFileTransfer(false, message);
+    FailConnection(message);
+}
+
+void ClientConnection::CancelFileTransfer()
+{
+    if (!IsFileTransferActive() || transferState_ == TransferState::Cancel) return;
+    cancelRequested_ = true;
+    if (transferState_ == TransferState::UploadCreate || transferState_ == TransferState::DownloadRequest ||
+        transferState_ == TransferState::UploadChunk || transferState_ == TransferState::UploadComplete) return;
+    SendFileCancel();
+}
+
+void ClientConnection::SendFileCancel()
+{
+    QByteArray body;
+    QDataStream stream(&body, QIODevice::WriteOnly);
+    stream.setByteOrder(QDataStream::BigEndian);
+    stream << transferId_;
+    transferState_ = TransferState::Cancel;
+    if (!QueueFileFrame(ClientCommandType::FileUploadCancel, body))
+    {
+        FailFileProtocol(QStringLiteral("无法发送取消请求。"));
+        return;
+    }
+    transferTimer_.start(30000);
+}
+
+void ClientConnection::SendNextUploadChunk()
+{
+    if (cancelRequested_)
+    {
+        SendFileCancel();
+        return;
+    }
+    QByteArray body;
+    QDataStream stream(&body, QIODevice::WriteOnly);
+    stream.setByteOrder(QDataStream::BigEndian);
+    stream << transferId_;
+    ClientCommandType type = ClientCommandType::FileUploadComplete;
+    if (transferOffset_ < transferSize_)
+    {
+        const qint64 requested = static_cast<qint64>(qMin<quint64>(MaxFileChunkDataSize, transferSize_ - transferOffset_));
+        const QByteArray data = uploadFile_.read(requested);
+        if (data.size() != requested)
+        {
+            FailFileProtocol(QStringLiteral("读取上传文件失败或文件已变化。"));
+            return;
+        }
+        stream << transferOffset_;
+        body.append(data);
+        transferExpectedOffset_ = transferOffset_ + static_cast<quint64>(data.size());
+        transferState_ = TransferState::UploadChunk;
+        type = ClientCommandType::FileChunk;
+    }
+    else
+        transferState_ = TransferState::UploadComplete;
+    if (!QueueFileFrame(type, body))
+    {
+        FailFileProtocol(QStringLiteral("文件上传消息发送失败。"));
+        return;
+    }
+    transferTimer_.start(30000);
+}
+
+void ClientConnection::OnFileTransferResult(ClientCommandType type, const FileTransferStatus& result)
+{
+    if (!IsFileTransferActive()) return;
+    if (transferState_ == TransferState::Cancel && type == ClientCommandType::FileUploadCancel)
+    {
+        if (result.transferId != transferId_ || (result.fileId != 0 && result.fileId != transferFileId_))
+        {
+            FailFileProtocol(QStringLiteral("取消响应与当前任务不匹配。"));
+            return;
+        }
+        FinishFileTransfer(false, result.succeeded ? QStringLiteral("文件传输已取消。") : result.errorMessage);
+        return;
+    }
+    const bool expectedUpload = transferUpload_ &&
+        ((transferState_ == TransferState::UploadCreate && type == ClientCommandType::FileUploadRequest) ||
+         (transferState_ == TransferState::UploadChunk && type == ClientCommandType::FileChunk) ||
+         (transferState_ == TransferState::UploadComplete && type == ClientCommandType::FileUploadComplete));
+    const bool expectedDownload = !transferUpload_ && transferState_ == TransferState::DownloadData &&
+        type == ClientCommandType::FileDownloadComplete;
+    if (!expectedUpload && !expectedDownload) return;
+    if (!result.succeeded)
+    {
+        FinishFileTransfer(false, result.errorMessage);
+        return;
+    }
+    if (transferState_ == TransferState::UploadCreate)
+    {
+        if (result.nextOffset != 0) { FailFileProtocol(QStringLiteral("上传初始偏移无效。")); return; }
+        transferFileId_ = result.fileId;
+        transferId_ = result.transferId;
+        SendNextUploadChunk();
+        return;
+    }
+    if (result.transferId != transferId_ || result.fileId != transferFileId_)
+    {
+        FailFileProtocol(QStringLiteral("文件响应与当前任务不匹配。"));
+        return;
+    }
+    if (transferState_ == TransferState::UploadChunk)
+    {
+        if (result.nextOffset != transferExpectedOffset_) { FailFileProtocol(QStringLiteral("上传确认偏移无效。")); return; }
+        transferOffset_ = result.nextOffset;
+        emit FileTransferProgress(transferOffset_, transferSize_);
+        SendNextUploadChunk();
+        return;
+    }
+    if (result.nextOffset != transferSize_ || (!transferUpload_ && transferOffset_ != transferSize_))
+    {
+        FailFileProtocol(QStringLiteral("文件传输结束偏移无效。"));
+        return;
+    }
+    if (!transferUpload_ && !downloadFile_.commit())
+    {
+        FinishFileTransfer(false, QStringLiteral("保存下载文件失败。"));
+        return;
+    }
+    FinishFileTransfer(true, transferUpload_ ? QStringLiteral("上传完成。") : QStringLiteral("下载完成。"));
+}
+
+void ClientConnection::OnFileDownloadResponse(const FileDownloadResponse& response)
+{
+    if (transferState_ != TransferState::DownloadRequest) return;
+    if (!response.succeeded) { FinishFileTransfer(false, response.errorMessage); return; }
+    if (response.fileId != transferFileId_ || response.nextOffset != 0)
+    {
+        FailFileProtocol(QStringLiteral("下载响应与当前任务不匹配。"));
+        return;
+    }
+    transferId_ = response.transferId;
+    transferSize_ = response.fileSize;
+    transferName_ = response.fileName;
+    transferState_ = TransferState::DownloadData;
+    transferTimer_.start(30000);
+    emit FileTransferProgress(0, transferSize_);
+    if (cancelRequested_) CancelFileTransfer();
+}
+
+void ClientConnection::OnFileDownloadChunk(const FileDownloadChunk& chunk)
+{
+    if (transferState_ == TransferState::Cancel && !transferUpload_) return;
+    if (transferState_ != TransferState::DownloadData || transferUpload_) return;
+    if (chunk.transferId != transferId_ || chunk.offset != transferOffset_ ||
+        static_cast<quint64>(chunk.data.size()) > transferSize_ - transferOffset_)
+    {
+        FailFileProtocol(QStringLiteral("下载分块的任务或偏移无效。"));
+        return;
+    }
+    if (downloadFile_.write(chunk.data) != chunk.data.size())
+    {
+        FailFileProtocol(QStringLiteral("写入下载文件失败。"));
+        return;
+    }
+    transferOffset_ += static_cast<quint64>(chunk.data.size());
+    transferTimer_.start(30000);
+    emit FileTransferProgress(transferOffset_, transferSize_);
 }
 
 void ClientConnection::DisconnectFromServer()

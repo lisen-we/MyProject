@@ -9,6 +9,10 @@
 #include <QtGui/QKeyEvent>
 #include <QtGui/QTextDocument>
 #include <QtWidgets/QHBoxLayout>
+#include <QtWidgets/QFileDialog>
+#include <QtWidgets/QInputDialog>
+#include <QtWidgets/QLineEdit>
+#include <QtWidgets/QPushButton>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QScrollBar>
 #include <QtWidgets/QTextEdit>
@@ -113,6 +117,32 @@ ChatRoomMainWindow::ChatRoomMainWindow(QWidget* parent)
     ui_->messageList->viewport()->installEventFilter(this);
     ui_->messageEdit->installEventFilter(this);
     connect(ui_->sendButton, &QPushButton::clicked, this, &ChatRoomMainWindow::SendMessage);
+    connect(ui_->uploadButton, &QPushButton::clicked, this, &ChatRoomMainWindow::UploadFile);
+    connect(ui_->downloadButton, &QPushButton::clicked, this, &ChatRoomMainWindow::DownloadFile);
+    connect(ui_->cancelTransferButton, &QPushButton::clicked, &connection_, &ClientConnection::CancelFileTransfer);
+    connect(&connection_, &ClientConnection::FileTransferProgress, this, [this](quint64 done, quint64 total)
+    {
+        if (active_) ShowNotice(QStringLiteral("文件传输：%1 / %2 字节").arg(done).arg(total), false);
+    });
+    connect(&connection_, &ClientConnection::FileTransferFinished, this,
+        [this](bool succeeded, bool upload, quint64 fileId, const QString& name, const QString& message)
+    {
+        if (!active_) return;
+        ShowNotice(message, !succeeded);
+        if (succeeded && upload)
+        {
+            const auto profile = information_.Profile();
+            GroupChatMessage notification;
+            notification.roomId = profile.roomId;
+            notification.senderAccount = profile.account;
+            notification.senderNickname = profile.nickname;
+            notification.text = QStringLiteral("文件：%1\n文件 ID：%2").arg(name).arg(fileId);
+            if (SendGroupChatRequest(profile.roomId, notification.text))
+                AppendMessage(notification, true);
+            else
+                ShowNotice(QStringLiteral("上传完成，文件 ID：%1。请手动分享给聊天室成员。").arg(fileId), true);
+        }
+    });
     connect(ui_->messageEdit, &QPlainTextEdit::textChanged, this, &ChatRoomMainWindow::RefreshState);
     connect(ui_->logoutButton, &QPushButton::clicked, this, &ChatRoomMainWindow::ReturnToLoginRequested);
     connect(ui_->retryProfileButton, &QPushButton::clicked, &information_, &SelfInformation::Refresh);
@@ -173,6 +203,9 @@ void ChatRoomMainWindow::RefreshState()
     const bool online = connection_.IsConnected() && connection_.IsAuthenticated();
     const bool ready = active_ && online && information_.IsReady() && !connection_.IsBusy();
     ui_->sendButton->setEnabled(ready && !ui_->messageEdit->toPlainText().trimmed().isEmpty());
+    ui_->uploadButton->setEnabled(ready && !connection_.IsFileTransferActive());
+    ui_->downloadButton->setEnabled(ready && !connection_.IsFileTransferActive());
+    ui_->cancelTransferButton->setEnabled(online && connection_.IsFileTransferActive());
     ui_->messageEdit->setEnabled(active_);
     ui_->connectionStatus->setText(online ? QStringLiteral("● 已连接") : QStringLiteral("● 已断开"));
     ui_->connectionStatus->setStyleSheet(online
@@ -189,6 +222,31 @@ void ChatRoomMainWindow::RefreshState()
         ui_->roomTitle->setText(QStringLiteral("聊天室 ID：%1").arg(profile.roomId));
         ui_->roomEntryTitle->setText(QStringLiteral("聊天室 %1").arg(profile.roomId));
     }
+}
+
+void ChatRoomMainWindow::UploadFile()
+{
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("选择要上传的文件"));
+    if (!path.isEmpty() && !connection_.StartFileUpload(path, information_.Profile().roomId))
+        ShowNotice(QStringLiteral("无法开始上传，请检查文件和连接状态。"), true);
+}
+
+void ChatRoomMainWindow::DownloadFile()
+{
+    bool accepted = false;
+    const QString text = QInputDialog::getText(this, QStringLiteral("下载文件"), QStringLiteral("文件 ID："),
+        QLineEdit::Normal, QString(), &accepted).trimmed();
+    if (!accepted) return;
+    bool valid = false;
+    const quint64 fileId = text.toULongLong(&valid);
+    if (!valid || fileId == 0)
+    {
+        ShowNotice(QStringLiteral("请输入有效的文件 ID。"), true);
+        return;
+    }
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("保存下载文件"));
+    if (!path.isEmpty() && !connection_.StartFileDownload(fileId, path))
+        ShowNotice(QStringLiteral("无法开始下载，请检查保存位置和连接状态。"), true);
 }
 
 void ChatRoomMainWindow::SendMessage()
