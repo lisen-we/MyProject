@@ -24,20 +24,20 @@ LoginPage::LoginPage(QWidget* parent)
     connect(&connection_, &ClientConnection::StateChanged, this, &LoginPage::RefreshConnectionState);
     connect(&connection_, &ClientConnection::StatusMessage, this, &LoginPage::ShowStatus);
     connect(&connection_, &ClientConnection::RequestFinished, this,
-        [this](quint16 type, bool succeeded)
+        [this](ClientCommandType type, bool succeeded)
     {
         ui_->loginPassword->clear();
         ui_->registerPassword->clear();
         ui_->confirmPassword->clear();
         if (!succeeded)
             return;
-        if (type == CreateUserMessageType)
+        if (type == ClientCommandType::CreateUserRequest)
         {
             ui_->loginAccount->setText(pendingAccount_);
             ui_->authTabs->setCurrentIndex(0);
             ui_->loginPassword->setFocus();
         }
-        else if (type == LoginMessageType)
+        else if (type == ClientCommandType::LoginRequest)
         {
             emit LoginSucceeded();
         }

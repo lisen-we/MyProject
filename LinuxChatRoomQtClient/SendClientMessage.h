@@ -66,9 +66,12 @@ public:
 signals:
     void StateChanged();
     void StatusMessage(const QString& message, bool isError);
-    void RequestFinished(quint16 requestType, bool succeeded);
+    void RequestFinished(ClientCommandType requestType, bool succeeded);
     void SelfInformationReceived(const UserProfile& profile);
     void GroupChatReceived(const GroupChatMessage& message);
+    void FileTransferResultReceived(ClientCommandType type, const FileTransferStatus& result);
+    void FileDownloadResponseReceived(const FileDownloadResponse& response);
+    void FileDownloadChunkReceived(const FileDownloadChunk& chunk);
 
 private:
     explicit ClientConnection(QObject* parent);
@@ -76,7 +79,7 @@ private:
     friend void SendLoginRequest();
     friend void SendGetInfRequest();
     friend bool SendGroupChatRequest(quint32 roomId, const QString& text);
-    void SendRequest(quint16 requestType);
+    void SendRequest(ClientCommandType requestType);
     void WritePendingRequest();
     void ReadServerMessages();
     void ResetRequest();
@@ -93,7 +96,7 @@ private:
     QString nickname_;
     QByteArray receiveBuffer_;
     QByteArray pendingFrame_;
-    quint16 pendingRequest_ = 0;
+    ClientCommandType pendingRequest_ = static_cast<ClientCommandType>(0);
     bool requestSent_ = false;
     bool closing_ = false;
     bool authenticated_ = false;

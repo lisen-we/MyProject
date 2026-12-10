@@ -3,6 +3,7 @@
 
 #include <QtCore/QtEndian>
 #include <QtCore/QTextCodec>
+#include <limits>
 
 namespace
 {
@@ -27,10 +28,31 @@ namespace
             return true;
         }
 
-        bool ReadText(QString& value, quint32 length, quint32 maximum)
+        bool Read64(quint64& value)
         {
-            if (length == 0 || length > maximum || length > static_cast<quint32>(size_ - offset_))
+            if (size_ - offset_ < 8) return false;
+            value = qFromBigEndian<quint64>(reinterpret_cast<const uchar*>(bytes_ + offset_));
+            offset_ += 8;
+            return true;
+        }
+
+        bool ReadResult(bool& succeeded)
+        {
+            if (size_ - offset_ < 1) return false;
+            const auto value = static_cast<unsigned char>(bytes_[offset_++]);
+            succeeded = value == 1;
+            return value <= 1;
+        }
+
+        bool ReadText(QString& value, quint32 length, quint32 maximum, bool allowEmpty = false)
+        {
+            if ((!allowEmpty && length == 0) || length > maximum || length > static_cast<quint32>(size_ - offset_))
                 return false;
+            if (length == 0)
+            {
+                value.clear();
+                return true;
+            }
             QTextCodec::ConverterState state;
             value = QTextCodec::codecForName("UTF-8")->toUnicode(
                 bytes_ + offset_, static_cast<int>(length), &state);
@@ -38,10 +60,10 @@ namespace
             return !value.isEmpty() && state.invalidChars == 0 && state.remainingChars == 0;
         }
 
-        bool ReadShortText(QString& value, quint16 maximum)
+        bool ReadShortText(QString& value, quint16 maximum, bool allowEmpty = false)
         {
             quint16 length = 0;
-            return Read16(length) && ReadText(value, length, maximum);
+            return Read16(length) && ReadText(value, length, maximum, allowEmpty);
         }
 
         bool AtEnd() const { return offset_ == size_; }
@@ -64,25 +86,49 @@ namespace
         }
         return true;
     }
+
+    bool IsFileTransferResultType(ClientCommandType type)
+    {
+        return type == ClientCommandType::FileUploadRequest || type == ClientCommandType::FileChunk ||
+            type == ClientCommandType::FileUploadComplete || type == ClientCommandType::FileUploadCancel ||
+            type == ClientCommandType::FileDownloadComplete;
+    }
+
+    bool ValidBodySize(ClientCommandType type, quint32 size)
+    {
+        if (IsFileTransferResultType(type)) return size >= 27;
+        switch (type)
+        {
+        case ClientCommandType::LoginRequest:
+        case ClientCommandType::CreateUserRequest:
+            return size == 1;
+        case ClientCommandType::SelfInformationRequest:
+            return size >= 1;
+        case ClientCommandType::GroupChatRequest:
+            return size >= 12;
+        case ClientCommandType::FileDownloadRequest:
+            return size >= 37;
+        case ClientCommandType::FileDownloadChunk:
+            return size > 16 && size - 16 <= MaxFileChunkDataSize;
+        default:
+            return false;
+        }
+    }
 }
 
 ResponseReadResult TakeServerResponse(QByteArray& buffer,
     ServerResponse& response, QString& error)
 {
     error.clear();
-    constexpr int headerSize = 8;
+    constexpr int headerSize = MessageHeaderSize;
     if (buffer.size() < headerSize)
         return ResponseReadResult::Incomplete;
     const auto* bytes = reinterpret_cast<const uchar*>(buffer.constData());
     const quint32 bodySize = qFromBigEndian<quint32>(bytes);
     const quint16 version = qFromBigEndian<quint16>(bytes + 4);
-    const quint16 type = qFromBigEndian<quint16>(bytes + 6);
-    const bool authResponse = type == CreateUserMessageType || type == LoginMessageType;
+    const ClientCommandType type = static_cast<ClientCommandType>(bytes[6]);
     if (version != MessageProtocolVersion || bodySize > MaxMessageBodySize ||
-        (authResponse && bodySize != 1) ||
-        (type == SelfInformationMessageType && bodySize < 1) ||
-        (type == GroupChatMessageType && bodySize < 12) ||
-        (!authResponse && type != SelfInformationMessageType && type != GroupChatMessageType))
+        !ValidBodySize(type, bodySize))
     {
         error = QStringLiteral("服务器响应的版本、类型或长度不符合当前协议。");
         return ResponseReadResult::Invalid;
@@ -97,7 +143,49 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
     const char* body = buffer.constData() + headerSize;
     switch (type)
     {
-    case GroupChatMessageType:
+    case ClientCommandType::FileUploadRequest:
+    case ClientCommandType::FileChunk:
+    case ClientCommandType::FileUploadComplete:
+    case ClientCommandType::FileUploadCancel:
+    case ClientCommandType::FileDownloadComplete:
+    {
+        BodyReader reader(body, static_cast<int>(bodySize));
+        FileTransferStatus& status = parsed.fileTransfer;
+        valid = reader.ReadResult(status.succeeded) && reader.Read64(status.fileId) &&
+            reader.Read64(status.transferId) && reader.Read64(status.nextOffset) &&
+            reader.ReadShortText(status.errorMessage, 65535, true) && reader.AtEnd();
+        if (valid && status.succeeded)
+            valid = status.fileId != 0 && status.transferId != 0 && status.errorMessage.isEmpty();
+        parsed.succeeded = status.succeeded;
+        break;
+    }
+    case ClientCommandType::FileDownloadRequest:
+    {
+        BodyReader reader(body, static_cast<int>(bodySize));
+        FileDownloadResponse& download = parsed.fileDownload;
+        valid = reader.ReadResult(download.succeeded) && reader.Read64(download.fileId) &&
+            reader.Read64(download.transferId) && reader.Read64(download.fileSize) &&
+            reader.Read64(download.nextOffset) && reader.ReadShortText(download.fileName, 255, true) &&
+            reader.ReadShortText(download.errorMessage, 65535, true) && reader.AtEnd();
+        if (valid && download.succeeded)
+            valid = download.fileId != 0 && download.transferId != 0 && !download.fileName.isEmpty() &&
+                download.nextOffset <= download.fileSize && download.errorMessage.isEmpty();
+        parsed.succeeded = download.succeeded;
+        break;
+    }
+    case ClientCommandType::FileDownloadChunk:
+    {
+        BodyReader reader(body, static_cast<int>(bodySize));
+        FileDownloadChunk& chunk = parsed.fileDownloadChunk;
+        valid = reader.Read64(chunk.transferId) && chunk.transferId != 0 && reader.Read64(chunk.offset);
+        if (valid)
+        {
+            chunk.data = QByteArray(body + 16, static_cast<int>(bodySize) - 16);
+            valid = chunk.offset <= std::numeric_limits<quint64>::max() - static_cast<quint64>(chunk.data.size());
+        }
+        break;
+    }
+    case ClientCommandType::GroupChatRequest:
     {
         BodyReader reader(body, static_cast<int>(bodySize));
         quint32 textLength = 0;
@@ -109,15 +197,15 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
             reader.ReadText(parsed.groupChat.text, textLength, MaxMessageBodySize) && reader.AtEnd();
         break;
     }
-    case LoginMessageType:
-    case CreateUserMessageType:
+    case ClientCommandType::LoginRequest:
+    case ClientCommandType::CreateUserRequest:
     {
         const unsigned char result = static_cast<unsigned char>(body[0]);
         parsed.succeeded = result == 1;
         valid = result <= 1 && bodySize == 1;
         break;
     }
-    case SelfInformationMessageType:
+    case ClientCommandType::SelfInformationRequest:
     {
         const unsigned char result = static_cast<unsigned char>(body[0]);
         parsed.succeeded = result == 1;
@@ -162,7 +250,24 @@ void ClientConnection::ReadServerMessages()
             FailConnection(error);
             return;
         }
-        if (response.type == GroupChatMessageType)
+        if (IsFileTransferResultType(response.type) || response.type == ClientCommandType::FileDownloadRequest ||
+            response.type == ClientCommandType::FileDownloadChunk)
+        {
+            if (!IsAuthenticated())
+            {
+                FailConnection(QStringLiteral("尚未登录，却收到了文件传输消息。"));
+                return;
+            }
+            // 文件消息通过独立信号分发，不消耗正在等待的认证或资料响应。
+            if (response.type == ClientCommandType::FileDownloadRequest)
+                emit FileDownloadResponseReceived(response.fileDownload);
+            else if (response.type == ClientCommandType::FileDownloadChunk)
+                emit FileDownloadChunkReceived(response.fileDownloadChunk);
+            else
+                emit FileTransferResultReceived(response.type, response.fileTransfer);
+            continue;
+        }
+        if (response.type == ClientCommandType::GroupChatRequest)
         {
             if (!IsAuthenticated())
             {
@@ -177,20 +282,20 @@ void ClientConnection::ReadServerMessages()
             FailConnection(QStringLiteral("收到了与当前请求不匹配的服务器响应。"));
             return;
         }
-        const quint16 completedRequest = pendingRequest_;
-        if (completedRequest == SelfInformationMessageType && response.succeeded &&
+        const ClientCommandType completedRequest = pendingRequest_;
+        if (completedRequest == ClientCommandType::SelfInformationRequest && response.succeeded &&
             response.profile.account != authenticatedAccount_)
         {
             FailConnection(QStringLiteral("服务器返回的个人资料与登录账号不一致。"));
             return;
         }
         ResetRequest();
-        if (completedRequest == LoginMessageType)
+        if (completedRequest == ClientCommandType::LoginRequest)
         {
             authenticated_ = response.succeeded;
             authenticatedAccount_ = response.succeeded ? account_ : QString();
         }
-        else if (completedRequest == SelfInformationMessageType)
+        else if (completedRequest == ClientCommandType::SelfInformationRequest)
         {
             profileReady_ = response.succeeded;
             if (response.succeeded)
@@ -201,11 +306,11 @@ void ClientConnection::ReadServerMessages()
         }
         emit StateChanged();
         QString statusMessage;
-        if (completedRequest == SelfInformationMessageType)
+        if (completedRequest == ClientCommandType::SelfInformationRequest)
             statusMessage = response.succeeded
                 ? QStringLiteral("个人资料已加载，可以开始聊天。")
                 : QStringLiteral("个人资料查询失败，请重试。");
-        else if (completedRequest == CreateUserMessageType)
+        else if (completedRequest == ClientCommandType::CreateUserRequest)
             statusMessage = response.succeeded
                 ? QStringLiteral("注册成功，请使用新账号登录。")
                 : QStringLiteral("注册失败：账号可能已存在，或服务器暂时无法处理。");

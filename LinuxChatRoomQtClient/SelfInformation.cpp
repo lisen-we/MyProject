@@ -22,9 +22,9 @@ SelfInformation::SelfInformation(QObject* parent) : QObject(parent)
         emit Changed();
     });
     connect(&connection, &ClientConnection::RequestFinished,
-        this, [this](quint16 type, bool succeeded)
+        this, [this](ClientCommandType type, bool succeeded)
     {
-        if (type == SelfInformationMessageType && !succeeded)
+        if (type == ClientCommandType::SelfInformationRequest && !succeeded)
         {
             loading_ = false;
             ready_ = false;

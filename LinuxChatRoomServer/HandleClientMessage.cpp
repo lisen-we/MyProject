@@ -1005,6 +1005,7 @@ namespace
         std::size_t received = 0;
         while (received < size)
         {
+            //从服务器磁盘开始读取数据，存入到result.data的指定偏移处
             const ssize_t count = pread(task.fd, result.data.data() + received, size - received,
                 static_cast<off_t>(task.nextOffset + received));
             if (count > 0) received += static_cast<std::size_t>(count);

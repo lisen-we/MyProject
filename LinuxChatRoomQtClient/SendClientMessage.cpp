@@ -34,7 +34,7 @@ namespace
         stream.writeRawData(bytes.constData(), bytes.size());
     }
 
-    QByteArray BuildRequest(quint16 type, const QString& account,
+    QByteArray BuildRequest(ClientCommandType type, const QString& account,
         const QString& password, const QString& nickname)
     {
         QByteArray body;
@@ -42,22 +42,22 @@ namespace
         bodyStream.setByteOrder(QDataStream::BigEndian);
         AppendField(bodyStream, account);
         AppendField(bodyStream, password);
-        if (type == CreateUserMessageType)
+        if (type == ClientCommandType::CreateUserRequest)
             AppendField(bodyStream, nickname);
         QByteArray frame;
         QDataStream headerStream(&frame, QIODevice::WriteOnly);
         headerStream.setByteOrder(QDataStream::BigEndian);
-        headerStream << static_cast<quint32>(body.size()) << MessageProtocolVersion << type;
+        headerStream << static_cast<quint32>(body.size()) << MessageProtocolVersion << static_cast<quint8>(type);
         frame.append(body);
         return frame;
     }
 
-    QByteArray WrapFrame(quint16 type, const QByteArray& body)
+    QByteArray WrapFrame(ClientCommandType type, const QByteArray& body)
     {
         QByteArray frame;
         QDataStream stream(&frame, QIODevice::WriteOnly);
         stream.setByteOrder(QDataStream::BigEndian);
-        stream << static_cast<quint32>(body.size()) << MessageProtocolVersion << type;
+        stream << static_cast<quint32>(body.size()) << MessageProtocolVersion << static_cast<quint8>(type);
         frame.append(body);
         return frame;
     }
@@ -72,9 +72,13 @@ ClientConnection& ClientConnection::Instance()
 ClientConnection::ClientConnection(QObject* parent)
     : QObject(parent), socket_(this), connectTimer_(this), responseTimer_(this)
 {
+    qRegisterMetaType<ClientCommandType>();
     qRegisterMetaType<UserProfile>();
     qRegisterMetaType<GroupChatMessage>();
-    socket_.setReadBufferSize(MaxMessageBodySize + 8);
+    qRegisterMetaType<FileTransferStatus>();
+    qRegisterMetaType<FileDownloadResponse>();
+    qRegisterMetaType<FileDownloadChunk>();
+    socket_.setReadBufferSize(MaxMessageBodySize + MessageHeaderSize);
     connectTimer_.setSingleShot(true);
     responseTimer_.setSingleShot(true);
     connect(&connectTimer_, &QTimer::timeout, this, [this]()
@@ -174,7 +178,7 @@ bool ClientConnection::IsConnecting() const
 
 bool ClientConnection::IsBusy() const
 {
-    return pendingRequest_ != 0;
+    return pendingRequest_ != static_cast<ClientCommandType>(0);
 }
 
 bool ClientConnection::IsAuthenticated() const { return authenticated_; }
@@ -189,8 +193,8 @@ void SendGetInfRequest()
         return;
     }
     connection.profileReady_ = false;
-    connection.pendingRequest_ = SelfInformationMessageType;
-    connection.pendingFrame_ = WrapFrame(SelfInformationMessageType, QByteArray());
+    connection.pendingRequest_ = ClientCommandType::SelfInformationRequest;
+    connection.pendingFrame_ = WrapFrame(ClientCommandType::SelfInformationRequest, QByteArray());
     connection.requestSent_ = false;
     emit connection.StateChanged();
     connection.WritePendingRequest();
@@ -223,7 +227,7 @@ bool SendGroupChatRequest(quint32 roomId, const QString& text)
     stream.setByteOrder(QDataStream::BigEndian);
     stream << roomId << static_cast<quint32>(bytes.size());
     body.append(bytes);
-    const QByteArray frame = WrapFrame(GroupChatMessageType, body);
+    const QByteArray frame = WrapFrame(ClientCommandType::GroupChatRequest, body);
     constexpr qint64 maxQueuedBytes = 4 * 1024 * 1024;
     if (connection.socket_.bytesToWrite() + connection.chatSendBuffer_.size() + frame.size() > maxQueuedBytes)
     {
@@ -256,7 +260,7 @@ void ClientConnection::ConnectToServer()
 void ClientConnection::ResetRequest()
 {
     responseTimer_.stop();
-    pendingRequest_ = 0;
+    pendingRequest_ = static_cast<ClientCommandType>(0);
     pendingFrame_.clear();
     requestSent_ = false;
     password_.clear();
@@ -296,7 +300,7 @@ void ClientConnection::FailConnection(const QString& message)
     emit StatusMessage(message, true);
 }
 
-void ClientConnection::SendRequest(quint16 requestType)
+void ClientConnection::SendRequest(ClientCommandType requestType)
 {
     if (IsBusy())
     {
@@ -304,7 +308,7 @@ void ClientConnection::SendRequest(quint16 requestType)
         return;
     }
     const QString error = ValidateInput(account_, password_, nickname_,
-        requestType == CreateUserMessageType);
+        requestType == ClientCommandType::CreateUserRequest);
     if (!error.isEmpty())
     {
         password_.clear();
@@ -312,7 +316,7 @@ void ClientConnection::SendRequest(quint16 requestType)
         return;
     }
     pendingFrame_ = BuildRequest(requestType, account_, password_, nickname_);
-    if (requestType == LoginMessageType)
+    if (requestType == ClientCommandType::LoginRequest)
     {
         authenticated_ = false;
         authenticatedAccount_.clear();
@@ -357,9 +361,9 @@ void ClientConnection::WritePendingRequest()
         pendingFrame_.remove(0, static_cast<int>(accepted));
         if (!pendingFrame_.isEmpty()) return;
         requestSent_ = true;
-        emit StatusMessage(pendingRequest_ == SelfInformationMessageType
+        emit StatusMessage(pendingRequest_ == ClientCommandType::SelfInformationRequest
             ? QStringLiteral("正在获取个人资料…")
-            : pendingRequest_ == CreateUserMessageType
+            : pendingRequest_ == ClientCommandType::CreateUserRequest
                 ? QStringLiteral("注册请求已发送，正在等待服务器响应…")
                 : QStringLiteral("登录请求已发送，正在等待服务器响应…"), false);
     }
@@ -367,10 +371,10 @@ void ClientConnection::WritePendingRequest()
 
 void SendCreateUserRequest()
 {
-    ClientConnection::Instance().SendRequest(CreateUserMessageType);
+    ClientConnection::Instance().SendRequest(ClientCommandType::CreateUserRequest);
 }
 
 void SendLoginRequest()
 {
-    ClientConnection::Instance().SendRequest(LoginMessageType);
+    ClientConnection::Instance().SendRequest(ClientCommandType::LoginRequest);
 }

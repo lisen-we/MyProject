@@ -42,6 +42,12 @@ namespace
             bytes.append(static_cast<char>(value >> shift));
     }
 
+    void Put64(QByteArray& bytes, quint64 value)
+    {
+        for (int shift = 56; shift >= 0; shift -= 8)
+            bytes.append(static_cast<char>(value >> shift));
+    }
+
     void PutText(QByteArray& bytes, const QString& text)
     {
         const QByteArray utf8 = text.toUtf8();
@@ -49,12 +55,12 @@ namespace
         bytes.append(utf8);
     }
 
-    QByteArray Frame(quint16 type, const QByteArray& body)
+    QByteArray Frame(ClientCommandType type, const QByteArray& body)
     {
         QByteArray result;
         Put32(result, static_cast<quint32>(body.size()));
         Put16(result, MessageProtocolVersion);
-        Put16(result, type);
+        result.append(static_cast<char>(type));
         return result + body;
     }
 
@@ -65,7 +71,7 @@ namespace
         Put32(body, room);
         PutText(body, account);
         PutText(body, nickname);
-        return Frame(SelfInformationMessageType, body);
+        return Frame(ClientCommandType::SelfInformationRequest, body);
     }
 
     QByteArray ChatFrame(const QString& text, quint32 room = 1,
@@ -77,7 +83,40 @@ namespace
         PutText(body, nickname);
         Put32(body, static_cast<quint32>(text.toUtf8().size()));
         body.append(text.toUtf8());
-        return Frame(GroupChatMessageType, body);
+        return Frame(ClientCommandType::GroupChatRequest, body);
+    }
+
+    QByteArray TransferBody(bool succeeded = true, quint64 fileId = 1001,
+        quint64 transferId = 2001, quint64 offset = 3, const QString& error = QString())
+    {
+        QByteArray body(1, succeeded ? '\1' : '\0');
+        Put64(body, fileId);
+        Put64(body, transferId);
+        Put64(body, offset);
+        PutText(body, error);
+        return body;
+    }
+
+    QByteArray DownloadBody(bool succeeded = true, quint64 size = 3, quint64 offset = 0,
+        const QString& name = QStringLiteral("测试.bin"), const QString& error = QString())
+    {
+        QByteArray body(1, succeeded ? '\1' : '\0');
+        Put64(body, succeeded ? 1001 : 0);
+        Put64(body, succeeded ? 2001 : 0);
+        Put64(body, size);
+        Put64(body, offset);
+        PutText(body, name);
+        PutText(body, error);
+        return body;
+    }
+
+    QByteArray DownloadChunkFrame(quint64 transferId = 2001, quint64 offset = 0,
+        const QByteArray& data = QByteArray::fromHex("00ff01"))
+    {
+        QByteArray body;
+        Put64(body, transferId);
+        Put64(body, offset);
+        return Frame(ClientCommandType::FileDownloadChunk, body + data);
     }
 
     class MockServer
@@ -106,16 +145,16 @@ namespace
             SendLoginRequest();
             if (!WaitUntil([&]() { return server.hasPendingConnections(); })) return false;
             peer.reset(server.nextPendingConnection());
-            if (Take(25) != QByteArray::fromHex("00000011000200010005616c69636500087061737331323334"))
+            if (Take(24) != QByteArray::fromHex("000000110003080005616c69636500087061737331323334"))
                 return false;
-            Reply(QByteArray::fromHex("000000010002000101"));
+            Reply(QByteArray::fromHex("0000000100030801"));
             return WaitUntil([&]() { return client.IsAuthenticated(); });
         }
 
         bool LoadProfile()
         {
             SelfInformation::Instance().Refresh();
-            if (Take(8) != QByteArray::fromHex("0000000000020005")) return false;
+            if (Take(MessageHeaderSize) != QByteArray::fromHex("00000000000328")) return false;
             Reply(ProfileFrame());
             return WaitUntil([]() { return SelfInformation::Instance().IsReady(); });
         }
@@ -130,6 +169,25 @@ class ClientTests final : public QObject
     Q_OBJECT
 
 private slots:
+    void protocolEnumValuesMatchWireFormat()
+    {
+        const ClientCommandType types[] = {
+            ClientCommandType::LoginRequest, ClientCommandType::GroupChatRequest,
+            ClientCommandType::FileUploadRequest, ClientCommandType::FileChunk,
+            ClientCommandType::FileUploadComplete, ClientCommandType::FileUploadCancel,
+            ClientCommandType::FileDownloadRequest, ClientCommandType::FileDownloadChunk,
+            ClientCommandType::FileDownloadComplete, ClientCommandType::CreateUserRequest,
+            ClientCommandType::SelfInformationRequest
+        };
+        const quint8 wireValues[] = {0x08, 0x10, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x28};
+        for (std::size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i)
+        {
+            QCOMPARE(static_cast<quint8>(types[i]), wireValues[i]);
+            QCOMPARE(EncodeClientCommandType(GetClientMessageCategory(types[i]),
+                GetClientMessageOperation(types[i])), wireValues[i]);
+        }
+    }
+
     void cleanup()
     {
         ClientConnection::Instance().DisconnectFromServer();
@@ -157,8 +215,8 @@ private slots:
 
     void fragmentedAndCoalescedResponses()
     {
-        const QByteArray registration = QByteArray::fromHex("000000010002000401");
-        const QByteArray login = QByteArray::fromHex("000000010002000100");
+        const QByteArray registration = QByteArray::fromHex("0000000100032001");
+        const QByteArray login = QByteArray::fromHex("0000000100030800");
         ServerResponse response;
         QString error;
         for (int split = 0; split < registration.size(); ++split)
@@ -169,11 +227,11 @@ private slots:
             buffer.append(registration.mid(split));
             buffer.append(login);
             QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
-            QCOMPARE(response.type, CreateUserMessageType);
+            QCOMPARE(response.type, ClientCommandType::CreateUserRequest);
             QVERIFY(response.succeeded);
             QCOMPARE(buffer, login);
             QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
-            QCOMPARE(response.type, LoginMessageType);
+            QCOMPARE(response.type, ClientCommandType::LoginRequest);
             QVERIFY(!response.succeeded);
             QVERIFY(buffer.isEmpty());
         }
@@ -182,11 +240,14 @@ private slots:
     void invalidResponse_data()
     {
         QTest::addColumn<QByteArray>("frame");
-        QTest::newRow("old-version") << QByteArray::fromHex("000000010001000401");
-        QTest::newRow("old-response-type") << QByteArray::fromHex("000000010002800401");
-        QTest::newRow("length") << QByteArray::fromHex("ffffffff00020004");
-        QTest::newRow("type") << QByteArray::fromHex("000000010002000901");
-        QTest::newRow("result") << QByteArray::fromHex("000000010002000402");
+        QTest::newRow("old-version") << QByteArray::fromHex("0000000100012001");
+        QTest::newRow("version-two") << QByteArray::fromHex("000000010002000401");
+        QTest::newRow("old-response-type") << QByteArray::fromHex("0000000100038001");
+        QTest::newRow("length") << QByteArray::fromHex("ffffffff000320");
+        QTest::newRow("type") << QByteArray::fromHex("0000000100030901");
+        QTest::newRow("unknown-category") << QByteArray::fromHex("000000010003f801");
+        QTest::newRow("unknown-file-operation") << QByteArray::fromHex("00000000000318");
+        QTest::newRow("result") << QByteArray::fromHex("0000000100032002");
     }
 
     void invalidResponse()
@@ -196,6 +257,147 @@ private slots:
         QString error;
         QCOMPARE(TakeServerResponse(frame, response, error), ResponseReadResult::Invalid);
         QVERIFY(!error.isEmpty());
+    }
+
+    void fileResponseFrameBoundaries()
+    {
+        QList<QByteArray> frames;
+        for (ClientCommandType type : {ClientCommandType::FileUploadRequest, ClientCommandType::FileChunk, ClientCommandType::FileUploadComplete,
+                           ClientCommandType::FileUploadCancel, ClientCommandType::FileDownloadComplete})
+            frames.append(Frame(type, TransferBody()));
+        frames.append(Frame(ClientCommandType::FileUploadCancel, TransferBody(false, 0, 0, 0, QStringLiteral("任务不存在"))));
+        frames.append(Frame(ClientCommandType::FileDownloadRequest, DownloadBody()));
+        frames.append(Frame(ClientCommandType::FileDownloadRequest, DownloadBody(false, 0, 0, QString(), QStringLiteral("无权限"))));
+        frames.append(DownloadChunkFrame());
+        QByteArray coalesced;
+        for (const QByteArray& frame : frames)
+        {
+            for (int split = 0; split < frame.size(); ++split)
+            {
+                QByteArray buffer = frame.left(split);
+                ServerResponse response;
+                QString error;
+                QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Incomplete);
+                QCOMPARE(buffer, frame.left(split));
+                buffer.append(frame.mid(split));
+                QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
+                QVERIFY(buffer.isEmpty());
+            }
+            coalesced.append(frame);
+        }
+        for (const QByteArray& frame : frames)
+        {
+            ServerResponse response;
+            QString error;
+            QCOMPARE(TakeServerResponse(coalesced, response, error), ResponseReadResult::Complete);
+            QCOMPARE(response.type, static_cast<ClientCommandType>(static_cast<quint8>(frame.at(6))));
+            if (response.type == ClientCommandType::FileDownloadRequest && response.succeeded)
+            {
+                QCOMPARE(response.fileDownload.fileName, QStringLiteral("测试.bin"));
+                QCOMPARE(response.fileDownload.fileSize, quint64(3));
+                QCOMPARE(response.fileDownload.nextOffset, quint64(0));
+            }
+            else if (response.type == ClientCommandType::FileDownloadChunk)
+            {
+                QCOMPARE(response.fileDownloadChunk.transferId, quint64(2001));
+                QCOMPARE(response.fileDownloadChunk.offset, quint64(0));
+                QCOMPARE(response.fileDownloadChunk.data, QByteArray::fromHex("00ff01"));
+            }
+            else if (response.type == ClientCommandType::FileUploadCancel && !response.succeeded)
+                QCOMPARE(response.fileTransfer.errorMessage, QStringLiteral("任务不存在"));
+            else if (response.type != ClientCommandType::FileDownloadRequest)
+            {
+                QCOMPARE(response.fileTransfer.fileId, quint64(1001));
+                QCOMPARE(response.fileTransfer.transferId, quint64(2001));
+                QCOMPARE(response.fileTransfer.nextOffset, quint64(3));
+            }
+        }
+        QVERIFY(coalesced.isEmpty());
+    }
+
+    void malformedFileResponses_data()
+    {
+        QTest::addColumn<QByteArray>("frame");
+        QByteArray body = TransferBody();
+        body[0] = '\2';
+        QTest::newRow("result-flag") << Frame(ClientCommandType::FileUploadRequest, body);
+        QTest::newRow("result-short") << Frame(ClientCommandType::FileChunk, TransferBody().left(26));
+        QTest::newRow("result-zero-file") << Frame(ClientCommandType::FileUploadRequest, TransferBody(true, 0));
+        QTest::newRow("result-zero-task") << Frame(ClientCommandType::FileUploadRequest, TransferBody(true, 1001, 0));
+        QTest::newRow("result-trailing") << Frame(ClientCommandType::FileUploadCancel, TransferBody() + 'x');
+        QTest::newRow("success-with-error") << Frame(ClientCommandType::FileDownloadComplete,
+            TransferBody(true, 1001, 2001, 3, "error"));
+        body = TransferBody(false, 0, 0, 0, "error");
+        body[body.size() - 1] = char(0xff);
+        QTest::newRow("error-utf8") << Frame(ClientCommandType::FileUploadRequest, body);
+        body = TransferBody();
+        body[25] = '\1';
+        QTest::newRow("error-length") << Frame(ClientCommandType::FileUploadRequest, body);
+        QTest::newRow("download-offset") << Frame(ClientCommandType::FileDownloadRequest, DownloadBody(true, 3, 4));
+        QTest::newRow("download-empty-name") << Frame(ClientCommandType::FileDownloadRequest, DownloadBody(true, 3, 0, QString()));
+        QTest::newRow("download-long-name") << Frame(ClientCommandType::FileDownloadRequest, DownloadBody(true, 3, 0, QString(256, 'x')));
+        QTest::newRow("download-trailing") << Frame(ClientCommandType::FileDownloadRequest, DownloadBody() + 'x');
+        body = DownloadBody();
+        body[35] = char(0xff);
+        QTest::newRow("download-name-utf8") << Frame(ClientCommandType::FileDownloadRequest, body);
+        QTest::newRow("chunk-empty") << DownloadChunkFrame(2001, 0, QByteArray());
+        QTest::newRow("chunk-too-large") << DownloadChunkFrame(2001, 0, QByteArray(65537, 'x'));
+        QTest::newRow("chunk-zero-task") << DownloadChunkFrame(0);
+        QTest::newRow("chunk-offset-overflow") << DownloadChunkFrame(2001, Q_UINT64_C(0xffffffffffffffff));
+    }
+
+    void malformedFileResponses()
+    {
+        QFETCH(QByteArray, frame);
+        const QByteArray original = frame;
+        ServerResponse response;
+        response.type = ClientCommandType::LoginRequest;
+        QString error;
+        QCOMPARE(TakeServerResponse(frame, response, error), ResponseReadResult::Invalid);
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(frame, original);
+        QCOMPARE(response.type, ClientCommandType::LoginRequest);
+    }
+
+    void maximumFileChunkAndEmptyDownload()
+    {
+        QByteArray buffer = DownloadChunkFrame(2001, 123, QByteArray(65536, '\0'));
+        ServerResponse response;
+        QString error;
+        QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
+        QCOMPARE(response.fileDownloadChunk.offset, quint64(123));
+        QCOMPARE(response.fileDownloadChunk.data.size(), 65536);
+        buffer = Frame(ClientCommandType::FileDownloadRequest, DownloadBody(true, 0)) +
+            Frame(ClientCommandType::FileDownloadComplete, TransferBody(true, 1001, 2001, 0));
+        QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
+        QVERIFY(response.succeeded);
+        QCOMPARE(response.fileDownload.fileSize, quint64(0));
+        QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
+        QVERIFY(response.succeeded);
+        QVERIFY(buffer.isEmpty());
+    }
+
+    void fileSignalsDoNotConsumePendingProfile()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        auto& client = ClientConnection::Instance();
+        QSignalSpy results(&client, &ClientConnection::FileTransferResultReceived);
+        QSignalSpy downloads(&client, &ClientConnection::FileDownloadResponseReceived);
+        QSignalSpy chunks(&client, &ClientConnection::FileDownloadChunkReceived);
+        SelfInformation::Instance().Refresh();
+        QCOMPARE(mock.Take(MessageHeaderSize), QByteArray::fromHex("00000000000328"));
+        mock.Reply(Frame(ClientCommandType::FileUploadRequest, TransferBody()) + Frame(ClientCommandType::FileDownloadRequest, DownloadBody()) +
+            DownloadChunkFrame() + Frame(ClientCommandType::FileDownloadComplete, TransferBody()) + ProfileFrame());
+        QTRY_VERIFY(SelfInformation::Instance().IsReady());
+        QCOMPARE(results.size(), 2);
+        QCOMPARE(downloads.size(), 1);
+        QCOMPARE(chunks.size(), 1);
+        QCOMPARE(qvariant_cast<FileTransferStatus>(results.at(1).at(1)).nextOffset, quint64(3));
+        QCOMPARE(qvariant_cast<FileDownloadResponse>(downloads.at(0).at(0)).fileName, QStringLiteral("测试.bin"));
+        QCOMPARE(qvariant_cast<FileDownloadChunk>(chunks.at(0).at(0)).data, QByteArray::fromHex("00ff01"));
+        QVERIFY(client.IsConnected());
+        QVERIFY(!client.IsBusy());
     }
 
     void registrationAndLoginThroughUi()
@@ -250,7 +452,7 @@ private slots:
             [&]() { received.append(peer->readAll()); });
         received.append(peer->readAll());
         const QByteArray expectedRegistration = QByteArray::fromHex(
-            "0000001f000200040005616c69636500087061737331323334000ce6b58be8af95e794a8e688b7");
+            "0000001f0003200005616c69636500087061737331323334000ce6b58be8af95e794a8e688b7");
         QTRY_COMPARE(received, expectedRegistration);
         SendCreateUserRequest();
         QTest::qWait(25);
@@ -261,7 +463,7 @@ private slots:
         peer->flush();
         QTest::qWait(25);
         QVERIFY(ClientConnection::Instance().IsBusy());
-        peer->write(QByteArray::fromHex("02000401"));
+        peer->write(QByteArray::fromHex("032001"));
         peer->flush();
         QTRY_VERIFY(!ClientConnection::Instance().IsBusy());
         QCOMPARE(tabs->currentIndex(), 0);
@@ -272,8 +474,8 @@ private slots:
         loginPassword->setText("wrong123");
         page.findChild<QPushButton*>("loginButton")->click();
         QTRY_COMPARE(received, QByteArray::fromHex(
-            "00000011000200010005616c696365000877726f6e67313233"));
-        peer->write(QByteArray::fromHex("000000010002000100"));
+            "000000110003080005616c696365000877726f6e67313233"));
+        peer->write(QByteArray::fromHex("0000000100030800"));
         peer->flush();
         QTRY_VERIFY(!ClientConnection::Instance().IsBusy());
         QVERIFY(status->text().contains(QStringLiteral("登录失败")));
@@ -283,12 +485,12 @@ private slots:
         loginPassword->setText("pass1234");
         page.findChild<QPushButton*>("loginButton")->click();
         QTRY_COMPARE(received, QByteArray::fromHex(
-            "00000011000200010005616c69636500087061737331323334"));
-        peer->write(QByteArray::fromHex("000000010002000101"));
+            "000000110003080005616c69636500087061737331323334"));
+        peer->write(QByteArray::fromHex("0000000100030801"));
         peer->flush();
         QTRY_VERIFY(chat.isVisible());
         QVERIFY(!page.isVisible());
-        QTRY_VERIFY(received.endsWith(QByteArray::fromHex("0000000000020005")));
+        QTRY_VERIFY(received.endsWith(QByteArray::fromHex("00000000000328")));
         QVERIFY(!chat.findChild<QPushButton*>("sendButton")->isEnabled());
         peer->write(ProfileFrame());
         peer->flush();
@@ -310,7 +512,7 @@ private slots:
     {
         const QByteArray profile = ProfileFrame();
         QCOMPARE(profile, QByteArray::fromHex(
-            "000000170002000501000000010005616c6963650009e788b1e4b8bde4b89d"));
+            "0000001700032801000000010005616c6963650009e788b1e4b8bde4b89d"));
         const QString text = QStringLiteral("<b>你好</b>\n下一行");
         const QByteArray chat = ChatFrame(text);
         for (const QByteArray& frame : {profile, chat})
@@ -344,8 +546,8 @@ private slots:
     void malformedProfileAndChat_data()
     {
         QTest::addColumn<QByteArray>("frame");
-        QTest::newRow("profile-failure-trailing") << Frame(SelfInformationMessageType, QByteArray::fromHex("0001"));
-        QTest::newRow("profile-invalid-result") << Frame(SelfInformationMessageType, QByteArray(1, '\2'));
+        QTest::newRow("profile-failure-trailing") << Frame(ClientCommandType::SelfInformationRequest, QByteArray::fromHex("0001"));
+        QTest::newRow("profile-invalid-result") << Frame(ClientCommandType::SelfInformationRequest, QByteArray(1, '\2'));
         QTest::newRow("profile-room-zero") << ProfileFrame("alice", "Alice", 0);
         QTest::newRow("profile-invalid-account") << ProfileFrame("bad account", "Alice");
         QTest::newRow("profile-nickname-length") << ProfileFrame("alice", QString(129, 'x'));
@@ -353,17 +555,17 @@ private slots:
         frame[frame.size() - 1] = char(0xff);
         QTest::newRow("profile-invalid-utf8") << frame;
         frame = ProfileFrame();
-        frame[13] = char(0x7f);
+        frame[MessageHeaderSize + 5] = char(0x7f);
         QTest::newRow("profile-field-overflow") << frame;
         QTest::newRow("chat-empty") << ChatFrame(QString());
         QTest::newRow("chat-room-zero") << ChatFrame("hello", 0);
         frame = ChatFrame("hello");
         frame[frame.size() - 1] = char(0xff);
         QTest::newRow("chat-invalid-utf8") << frame;
-        QByteArray body = ChatFrame("hello").mid(8);
+        QByteArray body = ChatFrame("hello").mid(MessageHeaderSize);
         body.append('x');
-        QTest::newRow("chat-trailing-data") << Frame(GroupChatMessageType, body);
-        QTest::newRow("chat-old-without-nickname") << Frame(GroupChatMessageType,
+        QTest::newRow("chat-trailing-data") << Frame(ClientCommandType::GroupChatRequest, body);
+        QTest::newRow("chat-old-without-nickname") << Frame(ClientCommandType::GroupChatRequest,
             QByteArray::fromHex("000000010003626f62000000026869"));
     }
 
@@ -389,7 +591,7 @@ private slots:
         QVERIFY(!send->isEnabled());
         QVERIFY(!QPixmap(SelfInformation::AvatarResource()).isNull());
         SelfInformation::Instance().Refresh();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
+        QCOMPARE(mock.Take(MessageHeaderSize), QByteArray::fromHex("00000000000328"));
         mock.Reply(ChatFrame(QStringLiteral("资料加载前的消息")) + ChatFrame("other room", 2) +
             ProfileFrame() + ChatFrame(QStringLiteral("你好！\n欢迎加入聊天室。")));
         QTRY_COMPARE(list->count(), 2);
@@ -408,7 +610,7 @@ private slots:
         Put32(body, 1);
         Put32(body, static_cast<quint32>(text.toUtf8().size()));
         body.append(text.toUtf8());
-        const QByteArray expected = Frame(2, body);
+        const QByteArray expected = Frame(ClientCommandType::GroupChatRequest, body);
         QCOMPARE(mock.Take(expected.size()), expected);
         QCOMPARE(list->count(), 3);
         QVERIFY(editor->toPlainText().isEmpty());
@@ -467,8 +669,8 @@ private slots:
         auto* send = chat.findChild<QPushButton*>("sendButton");
         auto* retry = chat.findChild<QPushButton*>("retryProfileButton");
         SelfInformation::Instance().Refresh();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
-        mock.Reply(Frame(SelfInformationMessageType, QByteArray(1, '\0')));
+        QCOMPARE(mock.Take(MessageHeaderSize), QByteArray::fromHex("00000000000328"));
+        mock.Reply(Frame(ClientCommandType::SelfInformationRequest, QByteArray(1, '\0')));
         QTRY_VERIFY(!SelfInformation::Instance().IsLoading());
         QVERIFY(!SelfInformation::Instance().IsReady());
         QVERIFY(retry->isVisible());
@@ -478,7 +680,7 @@ private slots:
         QTest::keyClick(editor, Qt::Key_Return);
         QCOMPARE(editor->toPlainText(), QStringLiteral("保留草稿"));
         retry->click();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
+        QCOMPARE(mock.Take(MessageHeaderSize), QByteArray::fromHex("00000000000328"));
         mock.Reply(ProfileFrame());
         QTRY_VERIFY(SelfInformation::Instance().IsReady());
         QVERIFY(send->isEnabled());
@@ -498,7 +700,7 @@ private slots:
             Put32(body, 1);
             Put32(body, static_cast<quint32>(text.toUtf8().size()));
             body.append(text.toUtf8());
-            expected.append(Frame(2, body));
+            expected.append(Frame(ClientCommandType::GroupChatRequest, body));
             QVERIFY(SendGroupChatRequest(1, text));
         }
         QCOMPARE(mock.Take(expected.size()), expected);
@@ -542,7 +744,7 @@ private slots:
         MockServer mock;
         QVERIFY(mock.Login());
         SelfInformation::Instance().Refresh();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
+        QCOMPARE(mock.Take(MessageHeaderSize), QByteArray::fromHex("00000000000328"));
         mock.Reply(ProfileFrame("someone_else"));
         QTRY_VERIFY(!ClientConnection::Instance().IsConnected());
         QVERIFY(!SelfInformation::Instance().IsReady());
@@ -556,7 +758,7 @@ private slots:
         chat.BeginSession();
         chat.show();
         SelfInformation::Instance().Refresh();
-        QCOMPARE(mock.Take(8), QByteArray::fromHex("0000000000020005"));
+        QCOMPARE(mock.Take(MessageHeaderSize), QByteArray::fromHex("00000000000328"));
         QVERIFY(WaitUntil([]() { return !ClientConnection::Instance().IsConnected(); }, 13000));
         QVERIFY(chat.isVisible());
         QVERIFY(!SelfInformation::Instance().IsLoading());
@@ -605,8 +807,8 @@ private slots:
         QScopedPointer<QTcpSocket> peer(server.nextPendingConnection());
         QTRY_VERIFY(peer->bytesAvailable() > 0);
         QCOMPARE(peer->readAll(), QByteArray::fromHex(
-            "0000001200020001000474657374000ae5af86e7a08131323334"));
-        peer->write(QByteArray::fromHex("000000010002000401"));
+            "00000012000308000474657374000ae5af86e7a08131323334"));
+        peer->write(QByteArray::fromHex("0000000100032001"));
         peer->flush();
         QTRY_VERIFY(!client.IsConnected());
         QVERIFY(!client.IsBusy());
@@ -631,7 +833,7 @@ private slots:
         peer.reset(server.nextPendingConnection());
         QTRY_VERIFY(peer->bytesAvailable() > 0);
         peer->readAll();
-        peer->write(QByteArray::fromHex("000000010002000100"));
+        peer->write(QByteArray::fromHex("0000000100030800"));
         peer->flush();
         QTRY_VERIFY(!client.IsBusy());
         QVERIFY(client.IsConnected());
