@@ -6,12 +6,17 @@
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QScopedPointer>
 #include <QtCore/QTemporaryDir>
+#include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtGui/QInputMethodEvent>
+#include <QtGui/QClipboard>
+#include <QtGui/QMouseEvent>
 #include <QtGui/QTextCursor>
 #include <QtNetwork/QTcpServer>
 #include <QtTest/QtTest>
 #include <QtWidgets/QLabel>
+#include <QtWidgets/QApplication>
+#include <QtWidgets/QInputDialog>
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QListWidget>
 #include <QtWidgets/QPlainTextEdit>
@@ -282,6 +287,90 @@ private slots:
         QVERIFY(target.open(QIODevice::ReadOnly));
         QCOMPARE(target.readAll(), QByteArray::fromHex("00ff01"));
         target.close();
+    }
+
+    void downloadToDefaultDirectoryPreservesNameAndExistingFiles()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString directory = temp.filePath(QStringLiteral("下载目录"));
+        QVERIFY(QDir().mkpath(directory));
+        QFile existing(QDir(directory).filePath(QStringLiteral("测试.bin")));
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write("keep"), qint64(4));
+        existing.close();
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        const QStringList names = {QStringLiteral("测试 (1).bin"), QStringLiteral("测试 (2).bin"),
+                                   QStringLiteral("测试 (3).bin")};
+        for (const QString& name : names)
+        {
+            QVERIFY(client.StartFileDownloadToDirectory(1001, directory));
+            QByteArray body; Put64(body, 1001); Put64(body, 0);
+            const QByteArray request = Frame(ClientCommandType::FileDownloadRequest, body);
+            QCOMPARE(mock.Take(request.size()), request);
+            mock.Reply(Frame(ClientCommandType::FileDownloadRequest, DownloadBody()) +
+                DownloadChunkFrame() + Frame(ClientCommandType::FileDownloadComplete, TransferBody()));
+            QTRY_COMPARE(finished.size(), names.indexOf(name) + 1);
+            QVERIFY(finished.last().at(0).toBool());
+            QFile result(QDir(directory).filePath(name));
+            QVERIFY(result.open(QIODevice::ReadOnly));
+            QCOMPARE(result.readAll(), QByteArray::fromHex("00ff01"));
+            QVERIFY(finished.last().at(4).toString().contains(name));
+        }
+        QVERIFY(existing.open(QIODevice::ReadOnly));
+        QCOMPARE(existing.readAll(), QByteArray("keep"));
+        existing.close();
+        const auto entries = QDir(directory).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot);
+        QCOMPARE(entries.size(), 4);
+    }
+
+    void downloadToDefaultDirectoryRejectsUnsafeName()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        QVERIFY(client.StartFileDownloadToDirectory(1001, temp.path()));
+        QByteArray body; Put64(body, 1001); Put64(body, 0);
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileDownloadRequest, body).size()),
+                 Frame(ClientCommandType::FileDownloadRequest, body));
+        mock.Reply(Frame(ClientCommandType::FileDownloadRequest, DownloadBody(true, 3, 0, QStringLiteral("../escape.bin"))));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(!finished.at(0).at(0).toBool());
+        QVERIFY(!client.IsConnected());
+        QVERIFY(QDir(temp.path()).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+    }
+
+    void cancelDefaultDownloadRemovesTemporaryFile()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        QVERIFY(client.StartFileDownloadToDirectory(1001, temp.path()));
+        QByteArray body; Put64(body, 1001); Put64(body, 0);
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileDownloadRequest, body).size()),
+                 Frame(ClientCommandType::FileDownloadRequest, body));
+        mock.Reply(Frame(ClientCommandType::FileDownloadRequest, DownloadBody()));
+        QTRY_VERIFY(!QDir(temp.path()).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+        client.CancelFileTransfer();
+        QByteArray cancel; Put64(cancel, 2001);
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileUploadCancel, cancel).size()),
+                 Frame(ClientCommandType::FileUploadCancel, cancel));
+        mock.Reply(Frame(ClientCommandType::FileUploadCancel, TransferBody(true, 1001, 2001, 0)));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(!finished.at(0).at(0).toBool());
+        QVERIFY(QDir(temp.path()).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
     }
 
     void rejectedDownloadPreservesExistingFile()
@@ -736,6 +825,74 @@ private slots:
         QString error;
         QCOMPARE(TakeServerResponse(frame, response, error), ResponseReadResult::Invalid);
         QVERIFY(!error.isEmpty());
+    }
+
+    void messageTextCanBeSelectedAndCopied()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        ChatRoomMainWindow chat;
+        chat.BeginSession();
+        chat.show();
+        QVERIFY(mock.LoadProfile());
+        chat.activateWindow();
+        QTRY_VERIFY(chat.isActiveWindow());
+        const QString id = QStringLiteral("16394076775215603478");
+        const QString message = QStringLiteral("文件：Qt5Core.dll\n文件 ID：%1").arg(id);
+        mock.Reply(ChatFrame(message));
+        auto* list = chat.findChild<QListWidget*>("messageList");
+        QTRY_COMPARE(list->count(), 1);
+        auto* editor = list->itemWidget(list->item(0))->findChild<QTextEdit*>("messageBody");
+        QVERIFY(editor);
+        QVERIFY(editor->isReadOnly());
+        QTextCursor cursor(editor->document());
+        const int start = editor->toPlainText().indexOf(id);
+        QVERIFY(start >= 0);
+        cursor.setPosition(start);
+        const QPoint startPoint = editor->cursorRect(cursor).center();
+        cursor.setPosition(start + id.size());
+        const QPoint endPoint = editor->cursorRect(cursor).center();
+        QTest::mousePress(editor->viewport(), Qt::LeftButton, Qt::NoModifier, startPoint);
+        QMouseEvent move(QEvent::MouseMove, endPoint, editor->viewport()->mapToGlobal(endPoint),
+            Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(editor->viewport(), &move);
+        QTest::mouseRelease(editor->viewport(), Qt::LeftButton, Qt::NoModifier, endPoint);
+        QCOMPARE(editor->textCursor().selectedText(), id);
+        QTRY_VERIFY(editor->hasFocus());
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(QApplication::clipboard()->text(), id);
+        QCOMPARE(editor->toPlainText(), message);
+    }
+
+    void downloadIdDialogHasReadableWidth()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        ChatRoomMainWindow chat;
+        chat.BeginSession();
+        chat.show();
+        QVERIFY(mock.LoadProfile());
+        auto* button = chat.findChild<QPushButton*>("downloadButton");
+        QVERIFY(button && button->isEnabled());
+        bool checked = false;
+        bool fits = false;
+        QTimer::singleShot(0, &chat, [&]()
+        {
+            auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* input = dialog->findChild<QLineEdit*>();
+            if (input)
+            {
+                const QString id = QStringLiteral("18446744073709551615");
+                input->setText(id);
+                checked = dialog->width() >= 420 && dialog->labelText() == QStringLiteral("文件 ID：");
+                fits = input->contentsRect().width() >= input->fontMetrics().width(id) + 16;
+            }
+            dialog->reject();
+        });
+        QTest::mouseClick(button, Qt::LeftButton);
+        QVERIFY(checked);
+        QVERIFY(fits);
     }
 
     void chatUiAndUnsolicitedMessages()

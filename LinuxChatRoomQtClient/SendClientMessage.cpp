@@ -4,6 +4,12 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDataStream>
 #include <QtCore/QFileInfo>
+#include <QtCore/QDir>
+#include <QtCore/QRegularExpression>
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 namespace
 {
@@ -61,6 +67,23 @@ namespace
         stream << static_cast<quint32>(body.size()) << MessageProtocolVersion << static_cast<quint8>(type);
         frame.append(body);
         return frame;
+    }
+
+    bool IsSafeDownloadFileName(const QString& name)
+    {
+        if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..") ||
+            name.contains('/') || name.contains('\\') || name.contains(QChar(0))) return false;
+        for (QChar ch : name)
+            if (ch.unicode() < 32) return false;
+#ifdef Q_OS_WIN
+        if (name.endsWith('.') || name.endsWith(' ') || name.contains(QRegularExpression(QStringLiteral("[:*?\\\"<>|]"))))
+            return false;
+        const QString stem = name.section('.', 0, 0).toUpper();
+        if (stem == QStringLiteral("CON") || stem == QStringLiteral("PRN") || stem == QStringLiteral("AUX") ||
+            stem == QStringLiteral("NUL") || QRegularExpression(QStringLiteral("^(COM|LPT)[1-9]$")).match(stem).hasMatch())
+            return false;
+#endif
+        return true;
     }
 }
 
@@ -344,6 +367,22 @@ bool ClientConnection::StartFileDownload(quint64 fileId, const QString& path)
         IsFileTransferActive() || fileId == 0 || path.isEmpty()) return false;
     downloadFile_.setFileName(path);
     if (!downloadFile_.open(QIODevice::WriteOnly)) return false;
+    downloadDirectory_.clear();
+    return BeginFileDownload(fileId);
+}
+
+bool ClientConnection::StartFileDownloadToDirectory(quint64 fileId, const QString& directory)
+{
+    if (!IsConnected() || !IsAuthenticated() || !profileReady_ || IsBusy() ||
+        IsFileTransferActive() || fileId == 0 || directory.isEmpty()) return false;
+    const QDir dir(directory);
+    if (!dir.exists() && !QDir().mkpath(dir.absolutePath())) return false;
+    downloadDirectory_ = dir.absolutePath();
+    return BeginFileDownload(fileId);
+}
+
+bool ClientConnection::BeginFileDownload(quint64 fileId)
+{
     transferUpload_ = false;
     transferState_ = TransferState::DownloadRequest;
     transferFileId_ = fileId;
@@ -364,6 +403,48 @@ bool ClientConnection::StartFileDownload(quint64 fileId, const QString& path)
     return true;
 }
 
+bool ClientConnection::PrepareDefaultDownload(const QString& fileName)
+{
+    if (!IsSafeDownloadFileName(fileName)) return false;
+    automaticDownloadFile_.reset(new QTemporaryFile(QDir(downloadDirectory_).filePath(QStringLiteral(".chat-download-XXXXXX"))));
+    return automaticDownloadFile_->open();
+}
+
+bool ClientConnection::CommitDefaultDownload(QString& savedPath)
+{
+    if (!automaticDownloadFile_ || !automaticDownloadFile_->flush()) return false;
+    automaticDownloadFile_->close();
+    const QFileInfo nameInfo(transferName_);
+    const QString base = nameInfo.completeBaseName();
+    const QString suffix = nameInfo.suffix();
+    for (int index = 0; index < 10000; ++index)
+    {
+        const QString name = index == 0 ? transferName_ :
+            base + QStringLiteral(" (%1)").arg(index) + (suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix);
+        const QString candidate = QDir(downloadDirectory_).filePath(name);
+#ifdef Q_OS_UNIX
+        // link() publishes without replacing a file created concurrently.
+        const QByteArray sourcePath = QFile::encodeName(automaticDownloadFile_->fileName());
+        const QByteArray targetPath = QFile::encodeName(candidate);
+        if (::link(sourcePath.constData(), targetPath.constData()) == 0)
+        {
+            savedPath = candidate;
+            return true;
+        }
+        if (errno != EEXIST) return false;
+#else
+        if (automaticDownloadFile_->rename(candidate))
+        {
+            automaticDownloadFile_->setAutoRemove(false);
+            savedPath = candidate;
+            return true;
+        }
+        if (!QFileInfo(candidate).exists() && !QFileInfo(candidate).isSymLink()) return false;
+#endif
+    }
+    return false;
+}
+
 void ClientConnection::FinishFileTransfer(bool succeeded, const QString& message)
 {
     if (!IsFileTransferActive()) return;
@@ -373,6 +454,11 @@ void ClientConnection::FinishFileTransfer(bool succeeded, const QString& message
     {
         downloadFile_.cancelWriting();
         downloadFile_.commit(); // Discard and close the temporary file before another transfer.
+    }
+    if (!downloadDirectory_.isEmpty())
+    {
+        automaticDownloadFile_.reset();
+        downloadDirectory_.clear();
     }
     const bool upload = transferUpload_;
     const quint64 fileId = transferFileId_;
@@ -501,12 +587,14 @@ void ClientConnection::OnFileTransferResult(ClientCommandType type, const FileTr
         FailFileProtocol(QStringLiteral("文件传输结束偏移无效。"));
         return;
     }
-    if (!transferUpload_ && !downloadFile_.commit())
+    QString savedPath;
+    if (!transferUpload_ && !(downloadDirectory_.isEmpty() ? downloadFile_.commit() : CommitDefaultDownload(savedPath)))
     {
         FinishFileTransfer(false, QStringLiteral("保存下载文件失败。"));
         return;
     }
-    FinishFileTransfer(true, transferUpload_ ? QStringLiteral("上传完成。") : QStringLiteral("下载完成。"));
+    FinishFileTransfer(true, transferUpload_ ? QStringLiteral("上传完成。") :
+        savedPath.isEmpty() ? QStringLiteral("下载完成。") : QStringLiteral("下载完成：%1").arg(QDir::toNativeSeparators(savedPath)));
 }
 
 void ClientConnection::OnFileDownloadResponse(const FileDownloadResponse& response)
@@ -522,9 +610,18 @@ void ClientConnection::OnFileDownloadResponse(const FileDownloadResponse& respon
     transferSize_ = response.fileSize;
     transferName_ = response.fileName;
     transferState_ = TransferState::DownloadData;
+    if (cancelRequested_)
+    {
+        CancelFileTransfer();
+        return;
+    }
+    if (!downloadDirectory_.isEmpty() && !PrepareDefaultDownload(response.fileName))
+    {
+        FailFileProtocol(QStringLiteral("无法在下载目录创建文件，或服务器返回的文件名无效。"));
+        return;
+    }
     transferTimer_.start(30000);
     emit FileTransferProgress(0, transferSize_);
-    if (cancelRequested_) CancelFileTransfer();
 }
 
 void ClientConnection::OnFileDownloadChunk(const FileDownloadChunk& chunk)
@@ -537,7 +634,9 @@ void ClientConnection::OnFileDownloadChunk(const FileDownloadChunk& chunk)
         FailFileProtocol(QStringLiteral("下载分块的任务或偏移无效。"));
         return;
     }
-    if (downloadFile_.write(chunk.data) != chunk.data.size())
+    QIODevice& output = downloadDirectory_.isEmpty() ? static_cast<QIODevice&>(downloadFile_) :
+        static_cast<QIODevice&>(*automaticDownloadFile_);
+    if (output.write(chunk.data) != chunk.data.size())
     {
         FailFileProtocol(QStringLiteral("写入下载文件失败。"));
         return;

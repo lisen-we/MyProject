@@ -5,6 +5,8 @@
 #include "ui_ChatRoomMainWindow.h"
 #include <QtCore/QTimer>
 #include <QtCore/QtMath>
+#include <QtCore/QStandardPaths>
+#include <QtCore/QDir>
 #include <QtGui/QInputMethodEvent>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QTextDocument>
@@ -52,8 +54,8 @@ namespace
             body_->setAcceptRichText(false);
             body_->setPlainText(message.text);
             body_->setFrameShape(QFrame::NoFrame);
-            body_->setFocusPolicy(Qt::NoFocus);
-            body_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            body_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+            body_->setFocusPolicy(Qt::ClickFocus);
             body_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
             body_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
             body_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
@@ -233,10 +235,14 @@ void ChatRoomMainWindow::UploadFile()
 
 void ChatRoomMainWindow::DownloadFile()
 {
-    bool accepted = false;
-    const QString text = QInputDialog::getText(this, QStringLiteral("下载文件"), QStringLiteral("文件 ID："),
-        QLineEdit::Normal, QString(), &accepted).trimmed();
-    if (!accepted) return;
+    QInputDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("下载文件"));
+    dialog.setLabelText(QStringLiteral("文件 ID："));
+    dialog.setInputMode(QInputDialog::TextInput);
+    dialog.setMinimumWidth(420);
+    dialog.resize(420, dialog.sizeHint().height());
+    if (dialog.exec() != QDialog::Accepted) return;
+    const QString text = dialog.textValue().trimmed();
     bool valid = false;
     const quint64 fileId = text.toULongLong(&valid);
     if (!valid || fileId == 0)
@@ -244,9 +250,11 @@ void ChatRoomMainWindow::DownloadFile()
         ShowNotice(QStringLiteral("请输入有效的文件 ID。"), true);
         return;
     }
-    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("保存下载文件"));
-    if (!path.isEmpty() && !connection_.StartFileDownload(fileId, path))
-        ShowNotice(QStringLiteral("无法开始下载，请检查保存位置和连接状态。"), true);
+    const QString directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (directory.isEmpty() || !connection_.StartFileDownloadToDirectory(fileId, directory))
+        ShowNotice(QStringLiteral("无法开始下载，请检查系统下载目录和连接状态。"), true);
+    else
+        ShowNotice(QStringLiteral("正在下载到：%1").arg(QDir::toNativeSeparators(directory)), false);
 }
 
 void ChatRoomMainWindow::SendMessage()

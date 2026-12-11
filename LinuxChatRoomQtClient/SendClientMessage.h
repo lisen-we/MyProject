@@ -7,6 +7,8 @@
 #include <QtCore/QTimer>
 #include <QtCore/QFile>
 #include <QtCore/QSaveFile>
+#include <QtCore/QTemporaryFile>
+#include <memory>
 #include <QtNetwork/QTcpSocket>
 
 // File-transfer data models; fields must be serialized before transmission.
@@ -66,6 +68,7 @@ public:
     QString AuthenticatedAccount() const;
     bool StartFileUpload(const QString& path, quint32 roomId);
     bool StartFileDownload(quint64 fileId, const QString& path);
+    bool StartFileDownloadToDirectory(quint64 fileId, const QString& directory);
     void CancelFileTransfer();
     bool IsFileTransferActive() const;
 
@@ -101,6 +104,9 @@ private:
     void SendFileCancel();
     void FinishFileTransfer(bool succeeded, const QString& message);
     void FailFileProtocol(const QString& message);
+    bool BeginFileDownload(quint64 fileId);
+    bool PrepareDefaultDownload(const QString& fileName);
+    bool CommitDefaultDownload(QString& savedPath);
 
     enum class TransferState { Idle, UploadCreate, UploadChunk, UploadComplete, DownloadRequest, DownloadData, Cancel };
 
@@ -124,6 +130,8 @@ private:
     QByteArray chatSendBuffer_;
     QFile uploadFile_;
     QSaveFile downloadFile_;
+    std::unique_ptr<QTemporaryFile> automaticDownloadFile_;
+    QString downloadDirectory_;
     QTimer transferTimer_;
     TransferState transferState_ = TransferState::Idle;
     bool transferUpload_ = false;
