@@ -20,7 +20,6 @@ enum class ClientMessageCategory : std::uint8_t
 enum class FileUploadOperation : std::uint8_t
 {
     Create = 1,
-    Chunk = 2,
     Complete = 3,
     Cancel = 4
 };
@@ -44,10 +43,6 @@ enum class ClientCommandType : std::uint8_t
 {
     LoginRequest = EncodeClientCommandType(ClientMessageCategory::Login),
     GroupChatRequest = EncodeClientCommandType(ClientMessageCategory::GroupChat),
-    FileUploadRequest = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
-        static_cast<std::uint8_t>(FileUploadOperation::Create)),
-    FileChunk = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
-        static_cast<std::uint8_t>(FileUploadOperation::Chunk)),
     FileUploadComplete = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
         static_cast<std::uint8_t>(FileUploadOperation::Complete)),
     FileUploadCancel = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
@@ -112,30 +107,12 @@ struct GroupChatRequestBody
     std::string text;
 };
 
-// 文件正文：传输 ID（8 字节）、文件偏移（8 字节）和文件字节。
-// 文件数据长度等于正文长度减去 16，最多 64 KiB。
-// 文件偏移按原始文件字节数计算，从零开始。
-// 接收文件分块前，业务层需要先创建对应的文件传输任务。
-struct FileChunkBody
-{
-    std::uint64_t transferId = 0;
-    std::uint64_t offset = 0;
-    std::vector<std::uint8_t> data;
-};
-
 // 创建上传正文：房间 ID（4）、文件大小（8）、文件名长度（2）及 UTF-8 文件名。
 struct FileUploadRequest
 {
     std::uint32_t roomId = 0;
     std::string fileName;
     std::uint64_t fileSize = 0;
-};
-
-using FileUploadChunk = FileChunkBody;
-
-struct FileUploadCompleteRequest
-{
-    std::uint64_t transferId = 0;
 };
 
 struct FileDownloadRequest
@@ -169,9 +146,7 @@ struct ParsedClientMessage
     LoginRequestBody login;
     CreateUserRequestBody createUser;
     GroupChatRequestBody groupChat;
-    FileChunkBody fileChunk;
     FileUploadRequest fileUpload;
-    FileUploadCompleteRequest fileUploadComplete;
     FileDownloadRequest fileDownload;
     FileCancelRequest fileCancel;
 };

@@ -381,19 +381,14 @@ namespace
                                             throw std::runtime_error("Failed to send self information response");
                                         break;
                                     }
-                                    case ClientCommandType::FileUploadRequest:
-                                    case ClientCommandType::FileChunk:
-                                    case ClientCommandType::FileUploadComplete:
                                     case ClientCommandType::FileUploadCancel:
                                     {
-                                        const std::uint64_t requestedId = parsed.header.type == ClientCommandType::FileChunk
-                                            ? parsed.fileChunk.transferId : parsed.header.type == ClientCommandType::FileUploadComplete
-                                            ? parsed.fileUploadComplete.transferId : parsed.fileCancel.transferId;
+                                        const std::uint64_t requestedId = parsed.fileCancel.transferId;
                                         const auto streamed = streamUploads.find(requestedId);
-                                        if (parsed.header.type != ClientCommandType::FileUploadRequest && streamed != streamUploads.end())
+                                        if (streamed != streamUploads.end())
                                         {
                                             auto task = streamed->second;
-                                            if (parsed.header.type == ClientCommandType::FileUploadCancel && task->controlFd == ready_fd && OwnerAlive(*task))
+                                            if (task->controlFd == ready_fd && OwnerAlive(*task))
                                             {
                                                 FileTransferResult cancelResult;
                                                 cancelResult.fileId = task->fileId;
@@ -414,14 +409,11 @@ namespace
                                             }
                                             break;
                                         }
-                                        const FileUploadOperation operation = static_cast<FileUploadOperation>(
-                                            GetClientMessageOperation(parsed.header.type));
                                         FileTransferResult fileResult;
-                                        const bool cancelDownload = parsed.header.type == ClientCommandType::FileUploadCancel &&
-                                            IsFileDownloadTask(ready_fd, parsed.fileCancel.transferId);
+                                        const bool cancelDownload = IsFileDownloadTask(ready_fd, parsed.fileCancel.transferId);
                                         const bool succeeded = cancelDownload
                                             ? HandleFileDownLoadRequest(ready_fd, FileDownloadOperation::Cancel, parsed, fileResult)
-                                            : HandleFileSendRequest(ready_fd, operation, parsed, fileResult);
+                                            : HandleFileSendRequest(ready_fd, FileUploadOperation::Cancel, parsed, fileResult);
                                         if (!succeeded)
                                             std::cout << "File transfer request from fd = " << ready_fd
                                                       << " failed: " << fileResult.errorMessage << std::endl;

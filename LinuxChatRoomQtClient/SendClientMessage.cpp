@@ -543,9 +543,11 @@ void ClientConnection::OnStreamUploadResponse(const StreamUploadResponse& respon
     uploadHeaderPending_ = true;
     transferState_ = TransferState::UploadData;
     transferTimer_.start(30000);
+    //使用QTCP socket的connectToHost方法连接服务器建立新的tcp连接，这个建立是异步的
     uploadSocket_.connectToHost(socket_.peerAddress(), response.port);
 }
 
+//当检测到tcp连接建立成功之后开始写入上传数据
 void ClientConnection::WriteUploadData()
 {
     if (transferState_ != TransferState::UploadData || uploadSocket_.state() != QAbstractSocket::ConnectedState) return;

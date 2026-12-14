@@ -191,13 +191,12 @@ private slots:
     {
         const ClientCommandType types[] = {
             ClientCommandType::LoginRequest, ClientCommandType::GroupChatRequest,
-            ClientCommandType::FileUploadRequest, ClientCommandType::FileChunk,
             ClientCommandType::FileUploadComplete, ClientCommandType::FileUploadCancel,
             ClientCommandType::FileDownloadRequest, ClientCommandType::FileDownloadChunk,
             ClientCommandType::FileDownloadComplete, ClientCommandType::CreateUserRequest,
             ClientCommandType::SelfInformationRequest, ClientCommandType::StreamUploadRequest
         };
-        const quint8 wireValues[] = {0x08, 0x10, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x28, 0x30};
+        const quint8 wireValues[] = {0x08, 0x10, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x28, 0x30};
         for (std::size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i)
         {
             QCOMPARE(static_cast<quint8>(types[i]), wireValues[i]);
@@ -562,6 +561,8 @@ private slots:
         QTest::newRow("type") << QByteArray::fromHex("0000000100030901");
         QTest::newRow("unknown-category") << QByteArray::fromHex("000000010003f801");
         QTest::newRow("unknown-file-operation") << QByteArray::fromHex("00000000000318");
+        QTest::newRow("removed-upload-create") << Frame(static_cast<ClientCommandType>(0x19), TransferBody());
+        QTest::newRow("removed-upload-chunk") << Frame(static_cast<ClientCommandType>(0x1a), TransferBody());
         QTest::newRow("result") << QByteArray::fromHex("0000000100032002");
     }
 
@@ -577,7 +578,7 @@ private slots:
     void fileResponseFrameBoundaries()
     {
         QList<QByteArray> frames;
-        for (ClientCommandType type : {ClientCommandType::FileUploadRequest, ClientCommandType::FileChunk, ClientCommandType::FileUploadComplete,
+        for (ClientCommandType type : {ClientCommandType::FileUploadComplete,
                            ClientCommandType::FileUploadCancel, ClientCommandType::FileDownloadComplete})
             frames.append(Frame(type, TransferBody()));
         frames.append(Frame(ClientCommandType::FileUploadCancel, TransferBody(false, 0, 0, 0, QStringLiteral("任务不存在"))));
@@ -635,19 +636,19 @@ private slots:
         QTest::addColumn<QByteArray>("frame");
         QByteArray body = TransferBody();
         body[0] = '\2';
-        QTest::newRow("result-flag") << Frame(ClientCommandType::FileUploadRequest, body);
-        QTest::newRow("result-short") << Frame(ClientCommandType::FileChunk, TransferBody().left(26));
-        QTest::newRow("result-zero-file") << Frame(ClientCommandType::FileUploadRequest, TransferBody(true, 0));
-        QTest::newRow("result-zero-task") << Frame(ClientCommandType::FileUploadRequest, TransferBody(true, 1001, 0));
+        QTest::newRow("result-flag") << Frame(ClientCommandType::FileUploadComplete, body);
+        QTest::newRow("result-short") << Frame(ClientCommandType::FileUploadComplete, TransferBody().left(26));
+        QTest::newRow("result-zero-file") << Frame(ClientCommandType::FileUploadComplete, TransferBody(true, 0));
+        QTest::newRow("result-zero-task") << Frame(ClientCommandType::FileUploadComplete, TransferBody(true, 1001, 0));
         QTest::newRow("result-trailing") << Frame(ClientCommandType::FileUploadCancel, TransferBody() + 'x');
         QTest::newRow("success-with-error") << Frame(ClientCommandType::FileDownloadComplete,
             TransferBody(true, 1001, 2001, 3, "error"));
         body = TransferBody(false, 0, 0, 0, "error");
         body[body.size() - 1] = char(0xff);
-        QTest::newRow("error-utf8") << Frame(ClientCommandType::FileUploadRequest, body);
+        QTest::newRow("error-utf8") << Frame(ClientCommandType::FileUploadComplete, body);
         body = TransferBody();
         body[25] = '\1';
-        QTest::newRow("error-length") << Frame(ClientCommandType::FileUploadRequest, body);
+        QTest::newRow("error-length") << Frame(ClientCommandType::FileUploadComplete, body);
         QTest::newRow("download-offset") << Frame(ClientCommandType::FileDownloadRequest, DownloadBody(true, 3, 4));
         QTest::newRow("download-empty-name") << Frame(ClientCommandType::FileDownloadRequest, DownloadBody(true, 3, 0, QString()));
         QTest::newRow("download-long-name") << Frame(ClientCommandType::FileDownloadRequest, DownloadBody(true, 3, 0, QString(256, 'x')));
@@ -702,7 +703,7 @@ private slots:
         QSignalSpy chunks(&client, &ClientConnection::FileDownloadChunkReceived);
         SelfInformation::Instance().Refresh();
         QCOMPARE(mock.Take(MessageHeaderSize), QByteArray::fromHex("00000000000328"));
-        mock.Reply(Frame(ClientCommandType::FileUploadRequest, TransferBody()) + Frame(ClientCommandType::FileDownloadRequest, DownloadBody()) +
+        mock.Reply(Frame(ClientCommandType::FileUploadComplete, TransferBody()) + Frame(ClientCommandType::FileDownloadRequest, DownloadBody()) +
             DownloadChunkFrame() + Frame(ClientCommandType::FileDownloadComplete, TransferBody()) + ProfileFrame());
         QTRY_VERIFY(SelfInformation::Instance().IsReady());
         QCOMPARE(results.size(), 2);

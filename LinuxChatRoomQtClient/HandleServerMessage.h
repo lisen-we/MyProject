@@ -14,7 +14,7 @@ enum class ClientMessageCategory : quint8
 
 enum class FileUploadOperation : quint8
 {
-    Create = 1, Chunk = 2, Complete = 3, Cancel = 4
+    Create = 1, Complete = 3, Cancel = 4
 };
 
 enum class FileDownloadOperation : quint8
@@ -31,8 +31,6 @@ enum class ClientCommandType : quint8
 {
     LoginRequest = EncodeClientCommandType(ClientMessageCategory::Login),
     GroupChatRequest = EncodeClientCommandType(ClientMessageCategory::GroupChat),
-    FileUploadRequest = EncodeClientCommandType(ClientMessageCategory::FileTransfer, static_cast<quint8>(FileUploadOperation::Create)),
-    FileChunk = EncodeClientCommandType(ClientMessageCategory::FileTransfer, static_cast<quint8>(FileUploadOperation::Chunk)),
     FileUploadComplete = EncodeClientCommandType(ClientMessageCategory::FileTransfer, static_cast<quint8>(FileUploadOperation::Complete)),
     FileUploadCancel = EncodeClientCommandType(ClientMessageCategory::FileTransfer, static_cast<quint8>(FileUploadOperation::Cancel)),
     FileDownloadRequest = EncodeClientCommandType(ClientMessageCategory::FileTransfer, static_cast<quint8>(FileDownloadOperation::Request)),
@@ -55,12 +53,6 @@ constexpr quint8 GetClientMessageOperation(ClientCommandType type)
 }
 constexpr quint32 MaxMessageBodySize = 256u * 1024u;
 constexpr quint32 MaxFileChunkDataSize = 64u * 1024u;  //最大每次传输64KB
-
-struct FileUploadResponse
-{
-    bool succeeded = false;
-    quint64 transferId = 0;
-};
 
 struct StreamUploadResponse
 {

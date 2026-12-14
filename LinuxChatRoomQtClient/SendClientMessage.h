@@ -19,19 +19,6 @@ struct FileUploadRequest
     quint64 fileSize = 0;
 };
 
-// The existing file-chunk body is transfer ID, byte offset, then raw bytes.
-struct FileUploadChunk
-{
-    quint64 transferId = 0;
-    quint64 offset = 0;
-    QByteArray data;
-};
-
-struct FileUploadCompleteRequest
-{
-    quint64 transferId = 0;
-};
-
 struct FileDownloadRequest
 {
     quint64 fileId = 0;
@@ -46,7 +33,6 @@ struct FileCancelRequest
 void SendCreateUserRequest();
 void SendLoginRequest();
 void SendGetInfRequest();
-void SendFileUpLoadRequest();
 void SendFileDownLoadRequest();
 bool SendGroupChatRequest(quint32 roomId, const QString& text);
 

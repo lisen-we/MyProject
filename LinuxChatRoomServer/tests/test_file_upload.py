@@ -13,7 +13,7 @@ import unittest
 SOURCE = pathlib.Path(__file__).resolve().parents[1]
 VERSION = 3
 LOGIN, CHAT, REGISTER, SELF = 0x08, 0x10, 0x20, 0x28
-CREATE, CHUNK, FINISH, CANCEL = 0x19, 0x1A, 0x1B, 0x1C
+FINISH, CANCEL = 0x1B, 0x1C
 DOWNLOAD, DOWNLOAD_CHUNK, DOWNLOAD_FINISH = 0x1D, 0x1E, 0x1F
 STREAM_CREATE = 0x30
 
@@ -164,10 +164,6 @@ class UploadIntegrationTests(unittest.TestCase):
         return subprocess.check_output(["redis-cli", "-h", "127.0.0.1", "-p", str(self.redis_port),
                                         "--raw", *args]).rstrip(b"\n")
 
-    def create(self, sock, name, size):
-        sock.sendall(frame(CREATE, struct.pack(">IQ", 1, size) + field(name)))
-        return upload_result(sock, CREATE)
-
     def stream_create(self, sock, name, size):
         sock.sendall(frame(STREAM_CREATE, struct.pack(">IQ", 1, size) + field(name)))
         body = response(sock, STREAM_CREATE)
@@ -283,13 +279,12 @@ class UploadIntegrationTests(unittest.TestCase):
 
     def publish(self, content, name="下载测试.bin"):
         alice = self.login(b"alice")
-        created = self.create(alice, name.encode(), len(content))
+        created = self.stream_create(alice, name.encode(), len(content))
         self.assertEqual(created[0], 1)
-        for offset in range(0, len(content), 65536):
-            alice.sendall(frame(CHUNK, struct.pack(">QQ", created[2], offset) + content[offset:offset + 65536]))
-            self.assertEqual(upload_result(alice, CHUNK)[0], 1)
-        alice.sendall(frame(FINISH, struct.pack(">Q", created[2])))
-        self.assertEqual(upload_result(alice, FINISH)[0], 1)
+        data = self.stream_socket(created)
+        data.sendall(struct.pack(">Q", created[2]) + created[4] + content)
+        data.shutdown(socket.SHUT_WR)
+        self.assertEqual(upload_result(alice, FINISH)[:4], (1, created[1], created[2], len(content)))
         return created[1], created[2]
 
     def seed_large_file(self, size=16 * 1024 * 1024):
@@ -527,57 +522,27 @@ class UploadIntegrationTests(unittest.TestCase):
                 sock.sendall(frame(kind))
                 self.assertEqual(sock.recv(1), b"")
 
-    def test_upload_retry_complete_and_access_control(self):
-        alice, bob = self.login(b"alice"), self.login(b"bob")
-        name = "测试.bin".encode()
-        content = bytes(range(256)) * 300
-        ok, file_id, transfer_id, offset, error = self.create(alice, name, len(content))
-        self.assertEqual((ok, offset, error), (1, 0, ""))
-        self.assertNotEqual(file_id, 0)
-        self.assertNotEqual(transfer_id, 0)
-        temp_file = self.root / "filedata" / (str(file_id) + ".part")
-        self.assertTrue(temp_file.exists())
-        body = struct.pack(">QQ", transfer_id, 0) + content[:65536]
-        bob.sendall(frame(CHUNK, body))
-        self.assertEqual(upload_result(bob, CHUNK)[0], 0)
-        alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
-        self.assertEqual(upload_result(alice, FINISH)[0], 0)
-        packet = frame(CHUNK, body)
-        alice.sendall(packet[:5])
-        alice.sendall(packet[5:])
-        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, file_id, transfer_id, 65536))
-        alice.sendall(packet)
-        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, file_id, transfer_id, 65536))
-        alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 0) + b"x" * 65536))
-        self.assertEqual(upload_result(alice, CHUNK)[0], 0)
-        self.redis_value("HSET", "chat:transfer:%d" % transfer_id, "nextOffset", "0")
-        alice.sendall(packet)
-        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, file_id, transfer_id, 65536))
-        alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 65537) + b"x"))
-        self.assertEqual(upload_result(alice, CHUNK)[0], 0)
-        alice.sendall(frame(CHUNK, struct.pack(">QQ", transfer_id, 65536) + content[65536:]))
-        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, file_id, transfer_id, len(content)))
-        alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
-        self.assertEqual(upload_result(alice, FINISH)[:4], (1, file_id, transfer_id, len(content)))
-        self.assertEqual((self.root / "filedata" / str(file_id)).read_bytes(), content)
-        self.assertFalse(temp_file.exists())
-        self.assertEqual(self.redis_value("HGET", "chat:file:%d" % file_id, "status"), b"available")
-        alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
-        self.assertEqual(upload_result(alice, FINISH)[0], 1)
-        alice.sendall(frame(CANCEL, struct.pack(">Q", transfer_id)))
-        self.assertEqual(upload_result(alice, CANCEL)[0], 0)
+    def test_removed_upload_types_are_rejected(self):
+        cases = ((0x19, struct.pack(">IQ", 1, 1) + field(b"x")),
+                 (0x1A, struct.pack(">QQ", 1, 0) + b"x"),
+                 (0x1B, struct.pack(">Q", 1)))
+        for kind, body in cases:
+            with self.subTest(kind=kind):
+                alice = self.login(b"alice")
+                alice.sendall(frame(kind, body))
+                self.assertEqual(alice.recv(1), b"")
 
     def test_cancel_and_distinct_identifiers(self):
         alice, bob = self.login(b"alice"), self.login(b"bob")
-        a = self.create(alice, b"same.txt", 4)
-        b = self.create(bob, b"same.txt", 4)
+        a = self.stream_create(alice, b"same.txt", 4)
+        b = self.stream_create(bob, b"same.txt", 4)
         self.assertEqual((a[0], b[0]), (1, 1))
         self.assertNotEqual(a[1], b[1])
         self.assertNotEqual(a[2], b[2])
         bob.sendall(frame(CANCEL, struct.pack(">Q", a[2])))
         self.assertEqual(upload_result(bob, CANCEL)[0], 0)
-        alice.sendall(frame(CHUNK, struct.pack(">QQ", a[2], 0) + b"ab"))
-        self.assertEqual(upload_result(alice, CHUNK)[:4], (1, a[1], a[2], 2))
+        data = self.stream_socket(a)
+        data.sendall(struct.pack(">Q", a[2]) + a[4] + b"ab")
         alice.sendall(frame(CANCEL, struct.pack(">Q", a[2])))
         self.assertEqual(upload_result(alice, CANCEL)[0], 1)
         self.assertFalse((self.root / "filedata" / (str(a[1]) + ".part")).exists())
@@ -588,20 +553,21 @@ class UploadIntegrationTests(unittest.TestCase):
 
     def test_validation_zero_length_and_unauthenticated(self):
         with self.connect() as sock:
-            sock.sendall(frame(CREATE, struct.pack(">IQ", 1, 0) + field(b"x")))
-            self.assertEqual(upload_result(sock, CREATE)[0], 0)
+            self.assertEqual(self.stream_create(sock, b"x", 0)[0], 0)
         alice = self.login(b"alice")
         for name in (b"", b"../bad", b"bad\\name", b"\xff", b"a" * 256):
-            self.assertEqual(self.create(alice, name, 1)[0], 0)
-        ok, file_id, transfer_id, offset, _ = self.create(alice, b"empty", 0)
-        self.assertEqual((ok, offset), (1, 0))
-        alice.sendall(frame(FINISH, struct.pack(">Q", transfer_id)))
+            self.assertEqual(self.stream_create(alice, name, 1)[0], 0)
+        created = self.stream_create(alice, b"empty", 0)
+        self.assertEqual(created[0], 1)
+        data = self.stream_socket(created)
+        data.sendall(struct.pack(">Q", created[2]) + created[4])
+        data.shutdown(socket.SHUT_WR)
         self.assertEqual(upload_result(alice, FINISH)[0], 1)
-        self.assertEqual((self.root / "filedata" / str(file_id)).read_bytes(), b"")
+        self.assertEqual((self.root / "filedata" / str(created[1])).read_bytes(), b"")
 
     def test_chat_still_works_during_upload(self):
         alice, bob = self.login(b"alice"), self.login(b"bob")
-        upload = self.create(alice, b"chat.txt", 4)
+        upload = self.stream_create(alice, b"chat.txt", 4)
         self.assertEqual(upload[0], 1)
         text = "传输期间聊天".encode()
         alice.sendall(frame(CHAT, struct.pack(">II", 1, len(text)) + text))
@@ -612,13 +578,13 @@ class UploadIntegrationTests(unittest.TestCase):
 
     def test_publish_never_overwrites_existing_file(self):
         alice = self.login(b"alice")
-        created = self.create(alice, b"collision.txt", 1)
+        created = self.stream_create(alice, b"collision.txt", 1)
         self.assertEqual(created[0], 1)
         final_path = self.root / "filedata" / str(created[1])
         final_path.write_bytes(b"existing")
-        alice.sendall(frame(CHUNK, struct.pack(">QQ", created[2], 0) + b"x"))
-        self.assertEqual(upload_result(alice, CHUNK)[0], 1)
-        alice.sendall(frame(FINISH, struct.pack(">Q", created[2])))
+        data = self.stream_socket(created)
+        data.sendall(struct.pack(">Q", created[2]) + created[4] + b"x")
+        data.shutdown(socket.SHUT_WR)
         self.assertEqual(upload_result(alice, FINISH)[0], 0)
         self.assertEqual(final_path.read_bytes(), b"existing")
         alice.sendall(frame(CANCEL, struct.pack(">Q", created[2])))
@@ -627,16 +593,16 @@ class UploadIntegrationTests(unittest.TestCase):
 
     def test_invalid_filename_length_closes_connection(self):
         alice = self.login(b"alice")
-        alice.sendall(frame(CREATE, struct.pack(">IQH", 1, 1, 2) + b"a"))
+        alice.sendall(frame(STREAM_CREATE, struct.pack(">IQH", 1, 1, 2) + b"a"))
         self.assertEqual(alice.recv(1), b"")
 
     def test_z_redis_unavailable(self):
         alice = self.login(b"alice")
         self.redis.terminate()
         self.redis.wait(timeout=5)
-        result = self.create(alice, b"offline.txt", 1)
+        result = self.stream_create(alice, b"offline.txt", 1)
         self.assertEqual(result[0], 0)
-        self.assertIn("Redis", result[4])
+        self.assertIn("Redis", result[5])
         alice.sendall(frame(DOWNLOAD, struct.pack(">QQ", 1, 0)))
         info = download_info(alice)
         self.assertEqual(info[0], 0)

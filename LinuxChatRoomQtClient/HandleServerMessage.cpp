@@ -97,8 +97,7 @@ namespace
 
     bool IsFileTransferResultType(ClientCommandType type)
     {
-        return type == ClientCommandType::FileUploadRequest || type == ClientCommandType::FileChunk ||
-            type == ClientCommandType::FileUploadComplete || type == ClientCommandType::FileUploadCancel ||
+        return type == ClientCommandType::FileUploadComplete || type == ClientCommandType::FileUploadCancel ||
             type == ClientCommandType::FileDownloadComplete;
     }
 
@@ -165,8 +164,6 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
         parsed.succeeded = stream.succeeded;
         break;
     }
-    case ClientCommandType::FileUploadRequest:
-    case ClientCommandType::FileChunk:
     case ClientCommandType::FileUploadComplete:
     case ClientCommandType::FileUploadCancel:
     case ClientCommandType::FileDownloadComplete:

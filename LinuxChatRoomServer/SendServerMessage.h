@@ -8,12 +8,6 @@ struct FileTransferResult;
 enum class ClientCommandType : std::uint8_t;
 
 // 文件传输数据模型；不能直接发送结构体内存。
-struct FileUploadResponse
-{
-    bool succeeded = false;
-    std::uint64_t transferId = 0;
-};
-
 struct FileAvailableNotification
 {
     std::uint64_t transferId = 0;
