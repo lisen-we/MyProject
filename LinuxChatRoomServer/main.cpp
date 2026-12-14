@@ -12,15 +12,171 @@
 #include <unordered_map>
 #include <stdexcept>
 #include <iostream>
+#include <chrono>
+#include <memory>
+#include <fcntl.h>
+#include <sodium.h>
 #include "HandleClientMessage.h"
 #include "SendServerMessage.h"
 namespace
 {
     constexpr int maxClientCount = 100;
     constexpr std::uint16_t defaultPort = 9527;
+    using Clock = std::chrono::steady_clock;
+    struct StreamUpload
+    {
+        int controlFd = -1;
+        int dataFd = -1;
+        int fileFd = -1;
+        std::weak_ptr<int> identity;
+        std::uint64_t fileId = 0;
+        std::uint64_t transferId = 0;
+        std::uint64_t size = 0;
+        std::uint64_t received = 0;
+        std::string account;
+        std::uint32_t roomId = 0;
+        std::array<unsigned char, 16> token{};
+        Clock::time_point deadline;
+        ~StreamUpload() { if (fileFd >= 0) close(fileFd); }
+    };
+    struct DataConnection
+    {
+        std::array<unsigned char, 24> header{};
+        std::size_t headerSize = 0;
+        std::shared_ptr<StreamUpload> upload;
+        Clock::time_point deadline;
+    };
+    std::unordered_map<std::uint64_t, std::shared_ptr<StreamUpload>> streamUploads;
+    std::unordered_map<int, DataConnection> dataConnections;
+
+    bool OwnerAlive(const StreamUpload& upload)
+    {
+        const auto session = sessions.find(upload.controlFd);
+        const auto identity = upload.identity.lock();
+        return identity && session != sessions.end() && session->second.identity == identity && session->second.loggedIn;
+    }
+
+    void CloseDataConnection(int fd, int epfd)
+    {
+        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+        close(fd);
+        dataConnections.erase(fd);
+    }
+
+    bool CancelStream(const std::shared_ptr<StreamUpload>& upload, int epfd, const std::string& error, bool notify)
+    {
+        if (upload->dataFd >= 0)
+        {
+            const int fd = upload->dataFd;
+            upload->dataFd = -1;
+            CloseDataConnection(fd, epfd);
+        }
+        const bool alive = OwnerAlive(*upload);
+        if (alive)
+        {
+            if (notify)
+            {
+                FileTransferResult failed;
+                failed.fileId = upload->fileId;
+                failed.transferId = upload->transferId;
+                failed.nextOffset = upload->received;
+                failed.errorMessage = error;
+                if (!SendFileTransferResult(upload->controlFd, epfd, ClientCommandType::FileUploadComplete, false, failed))
+                {
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, upload->controlFd, nullptr);
+                    close(upload->controlFd);
+                    sessions.erase(upload->controlFd);
+                }
+            }
+        }
+        const bool removed = CancelStreamUploadRecord(upload->account, upload->roomId, upload->transferId);
+        streamUploads.erase(upload->transferId);
+        return removed;
+    }
+
+    std::uint64_t ReadStreamId(const unsigned char* bytes)
+    {
+        std::uint64_t value = 0;
+        for (int i = 0; i < 8; ++i) value = (value << 8) | bytes[i];
+        return value;
+    }
+
+    void HandleDataConnection(int fd, int epfd)
+    {
+        auto found = dataConnections.find(fd);
+        if (found == dataConnections.end()) return;
+        DataConnection& connection = found->second;
+        if (!connection.upload)
+        {
+            const ssize_t count = recv(fd, connection.header.data() + connection.headerSize,
+                connection.header.size() - connection.headerSize, MSG_DONTWAIT);
+            if (count == 0 || (count < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+            { CloseDataConnection(fd, epfd); return; }
+            if (count < 0) return;
+            connection.headerSize += static_cast<std::size_t>(count);
+            if (connection.headerSize != connection.header.size()) return;
+            const auto task = streamUploads.find(ReadStreamId(connection.header.data()));
+            if (task == streamUploads.end() || task->second->dataFd >= 0 ||
+                !OwnerAlive(*task->second) || Clock::now() >= task->second->deadline ||
+                sodium_memcmp(connection.header.data() + 8, task->second->token.data(), 16) != 0)
+            { CloseDataConnection(fd, epfd); return; }
+            connection.upload = task->second;
+            auto upload = connection.upload;
+            upload->dataFd = fd;
+            upload->token.fill(0);
+            const std::string path = "filedata/" + std::to_string(upload->fileId) + ".part";
+            upload->fileFd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            struct stat info{};
+            if (upload->fileFd < 0 || fstat(upload->fileFd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size != 0)
+            { CancelStream(upload, epfd, "Could not open upload file", true); return; }
+            upload->deadline = Clock::now() + std::chrono::seconds(30);
+        }
+        auto upload = connection.upload;
+        if (!OwnerAlive(*upload)) { CancelStream(upload, epfd, "Control connection closed", false); return; }
+        char buffer[64 * 1024];
+        const ssize_t count = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (count < 0)
+        {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return;
+            CancelStream(upload, epfd, "Data connection failed", true); return;
+        }
+        if (count == 0)
+        {
+            if (upload->received != upload->size)
+            { CancelStream(upload, epfd, "Data connection closed before upload completed", true); return; }
+            const int closeResult = close(upload->fileFd);
+            upload->fileFd = -1;
+            if (closeResult != 0)
+            { CancelStream(upload, epfd, "Could not close upload file", true); return; }
+            FileTransferResult result;
+            const bool succeeded = CompleteStreamUpload(upload->controlFd, upload->transferId, upload->size, result);
+            if (!SendFileTransferResult(upload->controlFd, epfd, ClientCommandType::FileUploadComplete, succeeded, result))
+            {
+                epoll_ctl(epfd, EPOLL_CTL_DEL, upload->controlFd, nullptr);
+                close(upload->controlFd);
+                sessions.erase(upload->controlFd);
+            }
+            upload->dataFd = -1;
+            CloseDataConnection(fd, epfd);
+            streamUploads.erase(upload->transferId);
+            return;
+        }
+        if (static_cast<std::uint64_t>(count) > upload->size - upload->received)
+        { CancelStream(upload, epfd, "Upload exceeds declared file size", true); return; }
+        std::size_t written = 0;
+        while (written < static_cast<std::size_t>(count))
+        {
+            const ssize_t amount = write(upload->fileFd, buffer + written, static_cast<std::size_t>(count) - written);
+            if (amount > 0) written += static_cast<std::size_t>(amount);
+            else if (amount < 0 && errno == EINTR) continue;
+            else { CancelStream(upload, epfd, "Could not write upload file", true); return; }
+        }
+        upload->received += static_cast<std::uint64_t>(count);
+        upload->deadline = Clock::now() + std::chrono::seconds(30);
+    }
     // 注册响应使用 7 字节消息头，正文 1 字节：1 成功，0 失败。
 
-    int run_server(std::uint16_t port)
+    int run_server(std::uint16_t port, std::uint16_t requestedDataPort)
     {
         int server_socket, client_socket;
         sockaddr_in server_addr{}, client_addr{};
@@ -49,20 +205,63 @@ namespace
             close(server_socket);
             return 1;
         }
+        const int dataListener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (dataListener < 0)
+        {
+            std::perror("data socket");
+            close(server_socket);
+            return 1;
+        }
+        sockaddr_in dataAddress{};
+        dataAddress.sin_family = AF_INET;
+        dataAddress.sin_addr.s_addr = htonl(INADDR_ANY);
+        dataAddress.sin_port = htons(requestedDataPort);
+        socklen_t dataAddressLength = sizeof(dataAddress);
+        if (bind(dataListener, reinterpret_cast<sockaddr*>(&dataAddress), sizeof(dataAddress)) != 0 ||
+            listen(dataListener, maxClientCount) != 0 ||
+            getsockname(dataListener, reinterpret_cast<sockaddr*>(&dataAddress), &dataAddressLength) != 0 ||
+            sodium_init() < 0)
+        {
+            std::perror("data listener");
+            close(dataListener);
+            close(server_socket);
+            return 1;
+        }
+        const std::uint16_t dataPort = ntohs(dataAddress.sin_port);
         std::cout << "Server listening on port " << port << std::endl;
         //epoll逻辑
         epoll_event listen_event{};
         const int epfd = epoll_create1(EPOLL_CLOEXEC);
 
+        if (epfd < 0)
+        {
+            std::perror("epoll_create1");
+            close(dataListener);
+            close(server_socket);
+            return 1;
+        }
+
         listen_event.data.fd = server_socket;
         listen_event.events = EPOLLIN; //默认使用水平触发
         //把 server_socket 加入 epfd 的监听集合，监听规则由 listen_event.events 指定
         epoll_ctl(epfd, EPOLL_CTL_ADD, server_socket, &listen_event);
+        epoll_event dataEvent{};
+        dataEvent.data.fd = dataListener;
+        dataEvent.events = EPOLLIN;
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, dataListener, &dataEvent) != 0)
+        {
+            std::perror("epoll data listener");
+            close(epfd);
+            close(dataListener);
+            close(server_socket);
+            return 1;
+        }
+        std::cout << "File data port: " << dataPort << std::endl;
         //events 用于接收本次哪些对象就绪了
         std::array<epoll_event, 100> events{};
         while (true)
         {
-            const int count = epoll_wait(epfd, events.data(), static_cast<int>(events.size()), -1);
+            const int count = epoll_wait(epfd, events.data(), static_cast<int>(events.size()), 1000);
             if (count == -1)
             {
                 if (errno == EINTR)
@@ -75,7 +274,24 @@ namespace
                 {
                     const int ready_fd = events[i].data.fd;   //接收到的发生事件的文件描述符
                     const int ready_fd_event = events[i].events;  //接收到的实际事件
-                    if (ready_fd == server_socket)
+                    if (ready_fd == dataListener)
+                    {
+                        const int fd = accept4(dataListener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                        if (fd < 0) continue;
+                        if (dataConnections.size() >= 100) { close(fd); continue; }
+                        epoll_event event{};
+                        event.data.fd = fd;
+                        event.events = EPOLLIN | EPOLLRDHUP;
+                        if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event) != 0) { close(fd); continue; }
+                        DataConnection connection;
+                        connection.deadline = Clock::now() + std::chrono::seconds(30);
+                        dataConnections.emplace(fd, std::move(connection));
+                    }
+                    else if (dataConnections.find(ready_fd) != dataConnections.end())
+                    {
+                        HandleDataConnection(ready_fd, epfd);
+                    }
+                    else if (ready_fd == server_socket)
                     {
                         client_addr_len = sizeof(client_addr);
                         client_socket = accept(server_socket, (sockaddr*)&client_addr, &client_addr_len);
@@ -136,6 +352,10 @@ namespace
                                     }
                                     case ClientCommandType::LoginRequest:
                                     {
+                                        std::vector<std::shared_ptr<StreamUpload>> oldUploads;
+                                        for (const auto& entry : streamUploads)
+                                            if (entry.second->controlFd == ready_fd && OwnerAlive(*entry.second)) oldUploads.push_back(entry.second);
+                                        for (const auto& upload : oldUploads) CancelStream(upload, epfd, "Session changed", false);
                                         const bool loggedIn = HandleLoginRequest(parsed);
                                         clientSession& session = sessions.at(ready_fd);
                                         session.loggedIn = loggedIn;
@@ -166,6 +386,34 @@ namespace
                                     case ClientCommandType::FileUploadComplete:
                                     case ClientCommandType::FileUploadCancel:
                                     {
+                                        const std::uint64_t requestedId = parsed.header.type == ClientCommandType::FileChunk
+                                            ? parsed.fileChunk.transferId : parsed.header.type == ClientCommandType::FileUploadComplete
+                                            ? parsed.fileUploadComplete.transferId : parsed.fileCancel.transferId;
+                                        const auto streamed = streamUploads.find(requestedId);
+                                        if (parsed.header.type != ClientCommandType::FileUploadRequest && streamed != streamUploads.end())
+                                        {
+                                            auto task = streamed->second;
+                                            if (parsed.header.type == ClientCommandType::FileUploadCancel && task->controlFd == ready_fd && OwnerAlive(*task))
+                                            {
+                                                FileTransferResult cancelResult;
+                                                cancelResult.fileId = task->fileId;
+                                                cancelResult.transferId = task->transferId;
+                                                cancelResult.nextOffset = task->received;
+                                                const bool cancelled = CancelStream(task, epfd, "Cancelled", false);
+                                                if (!cancelled) cancelResult.errorMessage = "Could not clean up upload";
+                                                if (!SendFileTransferResult(ready_fd, epfd, parsed.header.type, cancelled, cancelResult))
+                                                    throw std::runtime_error("Failed to send cancellation response");
+                                            }
+                                            else
+                                            {
+                                                FileTransferResult denied;
+                                                denied.transferId = requestedId;
+                                                denied.errorMessage = "Stream upload is active";
+                                                if (!SendFileTransferResult(ready_fd, epfd, parsed.header.type, false, denied))
+                                                    throw std::runtime_error("Failed to send upload response");
+                                            }
+                                            break;
+                                        }
                                         const FileUploadOperation operation = static_cast<FileUploadOperation>(
                                             GetClientMessageOperation(parsed.header.type));
                                         FileTransferResult fileResult;
@@ -180,6 +428,37 @@ namespace
                                         if (!SendFileTransferResult(ready_fd, epfd,
                                             parsed.header.type, succeeded, fileResult))
                                             throw std::runtime_error("Failed to send file upload response");
+                                        break;
+                                    }
+                                    case ClientCommandType::StreamUploadRequest:
+                                    {
+                                        FileTransferResult result;
+                                        bool hasTask = false;
+                                        for (const auto& entry : streamUploads)
+                                            if (entry.second->controlFd == ready_fd && OwnerAlive(*entry.second)) hasTask = true;
+                                        bool succeeded = false;
+                                        std::array<unsigned char, 16> token{};
+                                        if (hasTask) result.errorMessage = "An upload is already active";
+                                        else if (streamUploads.size() >= 100) result.errorMessage = "Too many active stream uploads";
+                                        else succeeded = HandleFileSendRequest(ready_fd, FileUploadOperation::Create, parsed, result);
+                                        if (succeeded)
+                                        {
+                                            randombytes_buf(token.data(), token.size());
+                                            std::shared_ptr<StreamUpload> task(new StreamUpload);
+                                            task->controlFd = ready_fd;
+                                            task->identity = sessions.at(ready_fd).identity;
+                                            task->account = sessions.at(ready_fd).account;
+                                            task->roomId = sessions.at(ready_fd).roomId;
+                                            task->fileId = result.fileId;
+                                            task->transferId = result.transferId;
+                                            task->size = parsed.fileUpload.fileSize;
+                                            task->token = token;
+                                            task->deadline = Clock::now() + std::chrono::seconds(30);
+                                            streamUploads.emplace(task->transferId, task);
+                                        }
+                                        if (!SendStreamUploadResponse(ready_fd, epfd, succeeded, result,
+                                            succeeded ? dataPort : 0, token))
+                                            throw std::runtime_error("Failed to send stream upload response");
                                         break;
                                     }
                                     case ClientCommandType::FileDownloadRequest:
@@ -210,8 +489,20 @@ namespace
                     }
                 }
             }
+            const auto now = Clock::now();
+            std::vector<std::shared_ptr<StreamUpload>> expired;
+            for (const auto& entry : streamUploads)
+                if (!OwnerAlive(*entry.second) || now >= entry.second->deadline) expired.push_back(entry.second);
+            for (const auto& upload : expired) CancelStream(upload, epfd, "Upload connection timed out", true);
+            std::vector<int> unbound;
+            for (const auto& entry : dataConnections)
+                if (!entry.second.upload && now >= entry.second.deadline) unbound.push_back(entry.first);
+            for (int fd : unbound) CloseDataConnection(fd, epfd);
         }
+        while (!streamUploads.empty()) CancelStream(streamUploads.begin()->second, epfd, "Server stopped", false);
+        while (!dataConnections.empty()) CloseDataConnection(dataConnections.begin()->first, epfd);
         close(epfd);
+        close(dataListener);
         close(server_socket);
         return 0;
     }
@@ -219,19 +510,20 @@ namespace
 int main(int argc, char* argv[])
 {
     std::uint16_t port = defaultPort;
-    if (argc > 2)
+    std::uint16_t dataPort = 0;
+    if (argc > 3)
     {
-        std::cerr << "Usage: " << argv[0] << " [port]" << std::endl;
+        std::cerr << "Usage: " << argv[0] << " [control_port] [data_port]" << std::endl;
         return 1;
     }
 
-    if (argc == 2)
+    for (int index = 1; index < argc; ++index)
     {
-        const std::string input = argv[1];
+        const std::string input = argv[index];
         unsigned int value = 0;
         if (input.empty())
         {
-            std::cerr << "Port must be a number from 1 to 65535." << std::endl;
+            std::cerr << "Control port must be 1 to 65535; data port may be 0 to 65535." << std::endl;
             return 1;
         }
 
@@ -239,22 +531,23 @@ int main(int argc, char* argv[])
         {
             if (ch < '0' || ch > '9')
             {
-                std::cerr << "Port must be a number from 1 to 65535." << std::endl;
+                std::cerr << "Control port must be 1 to 65535; data port may be 0 to 65535." << std::endl;
                 return 1;
             }
             value = value * 10 + static_cast<unsigned int>(ch - '0');
             if (value > 65535)
             {
-                std::cerr << "Port must be a number from 1 to 65535." << std::endl;
+                std::cerr << "Control port must be 1 to 65535; data port may be 0 to 65535." << std::endl;
                 return 1;
             }
         }
-        if (value == 0)
+        if (value == 0 && index == 1)
         {
-            std::cerr << "Port must be a number from 1 to 65535." << std::endl;
+            std::cerr << "Control port must be 1 to 65535; data port may be 0 to 65535." << std::endl;
             return 1;
         }
-        port = static_cast<std::uint16_t>(value);
+        if (index == 1) port = static_cast<std::uint16_t>(value);
+        else dataPort = static_cast<std::uint16_t>(value);
     }
 
     const char* storageDir = "filedata";
@@ -280,5 +573,5 @@ int main(int argc, char* argv[])
     }
 
     std::cout << "File storage directory: " << storageDir << std::endl;
-    return run_server(port);
+    return run_server(port, dataPort);
 }

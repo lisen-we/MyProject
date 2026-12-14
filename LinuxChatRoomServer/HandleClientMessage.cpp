@@ -153,6 +153,7 @@ bool ProcessClientMessage(int client_fd)
             throw std::runtime_error("Invalid file chunk size");
         break;
     case ClientCommandType::FileUploadRequest:
+    case ClientCommandType::StreamUploadRequest:
         if (bodySize < 14)
             throw std::runtime_error("File upload request is too short");
         break;
@@ -237,6 +238,7 @@ bool ProcessClientMessage(int client_fd)
         parsed.fileChunk.data.assign(body + 16, body + bodySize);
         break;
     case ClientCommandType::FileUploadRequest:
+    case ClientCommandType::StreamUploadRequest:
     {
         parsed.fileUpload.roomId = ReadBigEndian<std::uint32_t>(body);
         parsed.fileUpload.fileSize = ReadBigEndian<std::uint64_t>(body + 4);
@@ -819,6 +821,58 @@ namespace
     }
 }
 
+bool CancelStreamUploadRecord(const std::string& account, std::uint32_t roomId, std::uint64_t transferId)
+{
+    clientSession session;
+    session.account = account;
+    session.roomId = roomId;
+    FileCancelRequest request;
+    request.transferId = transferId;
+    FileTransferResult result;
+    return CancelUploadTask(session, request, result);
+}
+
+bool CompleteStreamUpload(int clientFd, std::uint64_t transferId, std::uint64_t size, FileTransferResult& result)
+{
+    result = FileTransferResult{};
+    result.transferId = transferId;
+    const auto session = sessions.find(clientFd);
+    if (session == sessions.end() || !session->second.loggedIn)
+    {
+        result.errorMessage = "Client is not authenticated";
+        return false;
+    }
+    RedisConnection context = OpenUploadRedis();
+    if (!context) { result.errorMessage = "Could not connect to Redis"; return false; }
+    UploadRecord record;
+    if (!LoadUploadRecord(context.get(), transferId, record, result) ||
+        !CheckUploadOwner(session->second, record, result)) return false;
+    if (record.status != "uploading" || record.nextOffset != 0 || record.fileSize != size)
+    {
+        result.errorMessage = "Upload metadata changed during stream";
+        return false;
+    }
+    const std::string key = UploadTransferKey(transferId);
+    const std::string value = std::to_string(size);
+    const char* script = R"(
+        if redis.call('HGET', KEYS[1], 'status') ~= 'uploading' or
+           redis.call('HGET', KEYS[1], 'nextOffset') ~= '0' or
+           redis.call('HGET', KEYS[1], 'size') ~= ARGV[1] then return 0 end
+        redis.call('HSET', KEYS[1], 'nextOffset', ARGV[1])
+        return 1
+    )";
+    RedisResponse reply(static_cast<redisReply*>(redisCommand(context.get(),
+        "EVAL %s 1 %b %b", script, key.data(), key.size(), value.data(), value.size())), &freeReplyObject);
+    if (!reply || reply->type != REDIS_REPLY_INTEGER || reply->integer != 1)
+    {
+        result.errorMessage = "Could not update streamed upload progress in Redis";
+        return false;
+    }
+    FileUploadCompleteRequest request;
+    request.transferId = transferId;
+    return FinishUploadTask(session->second, request, result);
+}
+
 bool HandleFileSendRequest(int clientFd, FileUploadOperation operation,
     const ParsedClientMessage& parsed, FileTransferResult& result)
 {
@@ -836,7 +890,8 @@ bool HandleFileSendRequest(int clientFd, FileUploadOperation operation,
     switch (operation)
     {
     case FileUploadOperation::Create:
-        if (parsed.header.type != ClientCommandType::FileUploadRequest)
+        if (parsed.header.type != ClientCommandType::FileUploadRequest &&
+            parsed.header.type != ClientCommandType::StreamUploadRequest)
         {
             result.errorMessage = "Invalid file upload request type";
             return false;

@@ -9,7 +9,7 @@ constexpr int MessageHeaderSize = 7;
 // 类型字节：高 5 位为类别，低 3 位为操作；取值与服务器协议一致。
 enum class ClientMessageCategory : quint8
 {
-    Login = 1, GroupChat = 2, FileTransfer = 3, CreateUser = 4, SelfInformation = 5
+    Login = 1, GroupChat = 2, FileTransfer = 3, CreateUser = 4, SelfInformation = 5, StreamUpload = 6
 };
 
 enum class FileUploadOperation : quint8
@@ -39,7 +39,8 @@ enum class ClientCommandType : quint8
     FileDownloadChunk = EncodeClientCommandType(ClientMessageCategory::FileTransfer, static_cast<quint8>(FileDownloadOperation::Chunk)),
     FileDownloadComplete = EncodeClientCommandType(ClientMessageCategory::FileTransfer, static_cast<quint8>(FileDownloadOperation::Complete)),
     CreateUserRequest = EncodeClientCommandType(ClientMessageCategory::CreateUser),
-    SelfInformationRequest = EncodeClientCommandType(ClientMessageCategory::SelfInformation)
+    SelfInformationRequest = EncodeClientCommandType(ClientMessageCategory::SelfInformation),
+    StreamUploadRequest = EncodeClientCommandType(ClientMessageCategory::StreamUpload)
 };
 Q_DECLARE_METATYPE(ClientCommandType)
 
@@ -53,13 +54,24 @@ constexpr quint8 GetClientMessageOperation(ClientCommandType type)
     return static_cast<quint8>(type) & 0x07;
 }
 constexpr quint32 MaxMessageBodySize = 256u * 1024u;
-constexpr quint32 MaxFileChunkDataSize = 64u * 1024u;
+constexpr quint32 MaxFileChunkDataSize = 64u * 1024u;  //最大每次传输64KB
 
 struct FileUploadResponse
 {
     bool succeeded = false;
     quint64 transferId = 0;
 };
+
+struct StreamUploadResponse
+{
+    bool succeeded = false;
+    quint64 fileId = 0;
+    quint64 transferId = 0;
+    quint16 port = 0;
+    QByteArray token;
+    QString errorMessage;
+};
+Q_DECLARE_METATYPE(StreamUploadResponse)
 
 struct FileAvailableNotification
 {
@@ -119,6 +131,7 @@ struct ServerResponse
     FileTransferStatus fileTransfer;
     FileDownloadResponse fileDownload;
     FileDownloadChunk fileDownloadChunk;
+    StreamUploadResponse streamUpload;
 };
 
 enum class ResponseReadResult

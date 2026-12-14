@@ -36,6 +36,14 @@ namespace
             return true;
         }
 
+        bool ReadBytes(QByteArray& value, int length)
+        {
+            if (length < 0 || size_ - offset_ < length) return false;
+            value = QByteArray(bytes_ + offset_, length);
+            offset_ += length;
+            return true;
+        }
+
         bool ReadResult(bool& succeeded)
         {
             if (size_ - offset_ < 1) return false;
@@ -108,6 +116,8 @@ namespace
             return size >= 12;
         case ClientCommandType::FileDownloadRequest:
             return size >= 37;
+        case ClientCommandType::StreamUploadRequest:
+            return size >= 37;
         case ClientCommandType::FileDownloadChunk:
             return size > 16 && size - 16 <= MaxFileChunkDataSize;
         default:
@@ -143,6 +153,18 @@ ResponseReadResult TakeServerResponse(QByteArray& buffer,
     const char* body = buffer.constData() + headerSize;
     switch (type)
     {
+    case ClientCommandType::StreamUploadRequest:
+    {
+        BodyReader reader(body, static_cast<int>(bodySize));
+        StreamUploadResponse& stream = parsed.streamUpload;
+        valid = reader.ReadResult(stream.succeeded) && reader.Read64(stream.fileId) &&
+            reader.Read64(stream.transferId) && reader.Read16(stream.port) &&
+            reader.ReadBytes(stream.token, 16) && reader.ReadShortText(stream.errorMessage, 65535, true) && reader.AtEnd();
+        if (valid && stream.succeeded)
+            valid = stream.fileId != 0 && stream.transferId != 0 && stream.port != 0 && stream.errorMessage.isEmpty();
+        parsed.succeeded = stream.succeeded;
+        break;
+    }
     case ClientCommandType::FileUploadRequest:
     case ClientCommandType::FileChunk:
     case ClientCommandType::FileUploadComplete:
@@ -250,7 +272,7 @@ void ClientConnection::ReadServerMessages()
             FailConnection(error);
             return;
         }
-        if (IsFileTransferResultType(response.type) || response.type == ClientCommandType::FileDownloadRequest ||
+        if (IsFileTransferResultType(response.type) || response.type == ClientCommandType::StreamUploadRequest || response.type == ClientCommandType::FileDownloadRequest ||
             response.type == ClientCommandType::FileDownloadChunk)
         {
             if (!IsAuthenticated())
@@ -259,7 +281,9 @@ void ClientConnection::ReadServerMessages()
                 return;
             }
             // 文件消息通过独立信号分发，不消耗正在等待的认证或资料响应。
-            if (response.type == ClientCommandType::FileDownloadRequest)
+            if (response.type == ClientCommandType::StreamUploadRequest)
+                emit StreamUploadResponseReceived(response.streamUpload);
+            else if (response.type == ClientCommandType::FileDownloadRequest)
                 emit FileDownloadResponseReceived(response.fileDownload);
             else if (response.type == ClientCommandType::FileDownloadChunk)
                 emit FileDownloadChunkReceived(response.fileDownloadChunk);

@@ -15,6 +15,7 @@ VERSION = 3
 LOGIN, CHAT, REGISTER, SELF = 0x08, 0x10, 0x20, 0x28
 CREATE, CHUNK, FINISH, CANCEL = 0x19, 0x1A, 0x1B, 0x1C
 DOWNLOAD, DOWNLOAD_CHUNK, DOWNLOAD_FINISH = 0x1D, 0x1E, 0x1F
+STREAM_CREATE = 0x30
 
 
 def available_port():
@@ -166,6 +167,119 @@ class UploadIntegrationTests(unittest.TestCase):
     def create(self, sock, name, size):
         sock.sendall(frame(CREATE, struct.pack(">IQ", 1, size) + field(name)))
         return upload_result(sock, CREATE)
+
+    def stream_create(self, sock, name, size):
+        sock.sendall(frame(STREAM_CREATE, struct.pack(">IQ", 1, size) + field(name)))
+        body = response(sock, STREAM_CREATE)
+        if len(body) < 37:
+            raise AssertionError("Short stream response")
+        ok, file_id, transfer_id, port = struct.unpack(">BQQH", body[:19])
+        token = body[19:35]
+        error_size = struct.unpack(">H", body[35:37])[0]
+        if len(body) != 37 + error_size:
+            raise AssertionError("Invalid stream response length")
+        return ok, file_id, transfer_id, port, token, body[37:].decode("utf-8")
+
+    def stream_socket(self, stream):
+        sock = socket.create_connection(("127.0.0.1", stream[3]), timeout=3)
+        self.addCleanup(sock.close)
+        return sock
+
+    def test_stream_upload_and_chat(self):
+        alice, bob = self.login(b"alice"), self.login(b"bob")
+        content = bytes(range(256)) * 5000
+        created = self.stream_create(alice, b"stream.bin", len(content))
+        self.assertEqual(created[0], 1, created[-1])
+        self.assertNotEqual(created[3], 0)
+        data = self.stream_socket(created)
+        header = struct.pack(">Q", created[2]) + created[4]
+        data.sendall(header[:5])
+        data.sendall(header[5:] + content[:12345])
+        text = b"chat while streaming"
+        alice.sendall(frame(CHAT, struct.pack(">II", 1, len(text)) + text))
+        self.assertTrue(response(bob, CHAT).endswith(text))
+        data.sendall(content[12345:])
+        alice.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            alice.recv(1)
+        alice.settimeout(3)
+        data.shutdown(socket.SHUT_WR)
+        self.assertEqual(upload_result(alice, FINISH)[:4], (1, created[1], created[2], len(content)))
+        self.assertEqual((self.root / "filedata" / str(created[1])).read_bytes(), content)
+        self.assertEqual(self.redis_value("HGET", "chat:file:%d" % created[1], "status"), b"available")
+
+    def test_stream_invalid_token_and_replay(self):
+        alice = self.login(b"alice")
+        created = self.stream_create(alice, b"token.bin", 2)
+        wrong = self.stream_socket(created)
+        wrong.sendall(struct.pack(">Q", created[2]) + bytes(16))
+        self.assertEqual(wrong.recv(1), b"")
+        data = self.stream_socket(created)
+        data.sendall(struct.pack(">Q", created[2]) + created[4] + b"ab")
+        replay = self.stream_socket(created)
+        replay.sendall(struct.pack(">Q", created[2]) + created[4])
+        self.assertEqual(replay.recv(1), b"")
+        data.shutdown(socket.SHUT_WR)
+        self.assertEqual(upload_result(alice, FINISH)[:4], (1, created[1], created[2], 2))
+
+    def test_stream_requires_login_and_supports_fixed_data_port(self):
+        with self.connect() as sock:
+            self.assertEqual(self.stream_create(sock, b"unauthenticated", 0)[0], 0)
+        control_port = available_port()
+        data_port = available_port()
+        while data_port in (control_port, self.server_port, self.redis_port):
+            data_port = available_port()
+        process = subprocess.Popen([str(self.binary), str(control_port), str(data_port)], cwd=self.root,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            wait_for(control_port, process)
+            with socket.create_connection(("127.0.0.1", control_port), timeout=3) as sock:
+                sock.sendall(frame(LOGIN, field(b"alice") + field(b"password123")))
+                self.assertEqual(response(sock, LOGIN), b"\x01")
+                created = self.stream_create(sock, b"fixed-port", 0)
+                self.assertEqual(created[0], 1)
+                self.assertEqual(created[3], data_port)
+                with socket.create_connection(("127.0.0.1", data_port), timeout=3) as data:
+                    data.sendall(struct.pack(">Q", created[2]) + created[4])
+                    data.shutdown(socket.SHUT_WR)
+                    self.assertEqual(upload_result(sock, FINISH)[:4], (1, created[1], created[2], 0))
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+    def test_stream_empty_short_and_excess(self):
+        alice = self.login(b"alice")
+        for size, content, succeeds in ((0, b"", True), (4, b"ab", False), (2, b"abc", False)):
+            with self.subTest(size=size, content=content):
+                created = self.stream_create(alice, b"x.bin", size)
+                self.assertEqual(created[0], 1)
+                data = self.stream_socket(created)
+                data.sendall(struct.pack(">Q", created[2]) + created[4] + content)
+                data.shutdown(socket.SHUT_WR)
+                outcome = upload_result(alice, FINISH)
+                self.assertEqual(outcome[0], int(succeeds), outcome)
+                if succeeds:
+                    self.assertEqual((self.root / "filedata" / str(created[1])).read_bytes(), content)
+                else:
+                    self.assertFalse((self.root / "filedata" / str(created[1])).exists())
+
+    def test_stream_cancel_and_control_disconnect(self):
+        alice = self.login(b"alice")
+        created = self.stream_create(alice, b"cancel.bin", 10)
+        data = self.stream_socket(created)
+        data.sendall(struct.pack(">Q", created[2]) + created[4] + b"ab")
+        alice.sendall(frame(CANCEL, struct.pack(">Q", created[2])))
+        self.assertEqual(upload_result(alice, CANCEL)[0], 1)
+        self.assertFalse((self.root / "filedata" / (str(created[1]) + ".part")).exists())
+        created = self.stream_create(alice, b"disconnect.bin", 10)
+        data = self.stream_socket(created)
+        data.sendall(struct.pack(">Q", created[2]) + created[4] + b"ab")
+        alice.close()
+        deadline = time.monotonic() + 4
+        path = self.root / "filedata" / (str(created[1]) + ".part")
+        while path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(path.exists())
 
     def publish(self, content, name="下载测试.bin"):
         alice = self.login(b"alice")

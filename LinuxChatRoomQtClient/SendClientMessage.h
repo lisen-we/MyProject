@@ -79,6 +79,7 @@ signals:
     void SelfInformationReceived(const UserProfile& profile);
     void GroupChatReceived(const GroupChatMessage& message);
     void FileTransferResultReceived(ClientCommandType type, const FileTransferStatus& result);
+    void StreamUploadResponseReceived(const StreamUploadResponse& response);
     void FileDownloadResponseReceived(const FileDownloadResponse& response);
     void FileDownloadChunkReceived(const FileDownloadChunk& chunk);
     void FileTransferProgress(quint64 completed, quint64 total);
@@ -100,7 +101,8 @@ private:
     void OnFileTransferResult(ClientCommandType type, const FileTransferStatus& result);
     void OnFileDownloadResponse(const FileDownloadResponse& response);
     void OnFileDownloadChunk(const FileDownloadChunk& chunk);
-    void SendNextUploadChunk();
+    void OnStreamUploadResponse(const StreamUploadResponse& response);
+    void WriteUploadData();
     void SendFileCancel();
     void FinishFileTransfer(bool succeeded, const QString& message);
     void FailFileProtocol(const QString& message);
@@ -108,9 +110,10 @@ private:
     bool PrepareDefaultDownload(const QString& fileName);
     bool CommitDefaultDownload(QString& savedPath);
 
-    enum class TransferState { Idle, UploadCreate, UploadChunk, UploadComplete, DownloadRequest, DownloadData, Cancel };
+    enum class TransferState { Idle, UploadCreate, UploadData, UploadComplete, DownloadRequest, DownloadData, Cancel };
 
     QTcpSocket socket_;
+    QTcpSocket uploadSocket_;
     QTimer connectTimer_;
     QTimer responseTimer_;
     QString host_;
@@ -140,6 +143,7 @@ private:
     quint64 transferId_ = 0;
     quint64 transferSize_ = 0;
     quint64 transferOffset_ = 0;
-    quint64 transferExpectedOffset_ = 0;
+    QByteArray uploadPending_;
+    bool uploadHeaderPending_ = false;
     QString transferName_;
 };

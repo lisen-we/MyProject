@@ -13,7 +13,8 @@ enum class ClientMessageCategory : std::uint8_t
     GroupChat = 2,
     FileTransfer = 3,
     CreateUser = 4,
-    SelfInformation = 5
+    SelfInformation = 5,
+    StreamUpload = 6
 };
 
 enum class FileUploadOperation : std::uint8_t
@@ -58,7 +59,8 @@ enum class ClientCommandType : std::uint8_t
     FileDownloadComplete = EncodeClientCommandType(ClientMessageCategory::FileTransfer,
         static_cast<std::uint8_t>(FileDownloadOperation::Complete)), // 0x1F
     CreateUserRequest = EncodeClientCommandType(ClientMessageCategory::CreateUser),
-    SelfInformationRequest = EncodeClientCommandType(ClientMessageCategory::SelfInformation)
+    SelfInformationRequest = EncodeClientCommandType(ClientMessageCategory::SelfInformation),
+    StreamUploadRequest = EncodeClientCommandType(ClientMessageCategory::StreamUpload)
 };
 
 constexpr ClientMessageCategory GetClientMessageCategory(ClientCommandType type)
@@ -196,6 +198,7 @@ struct clientSession
     ParsedClientMessage parsedMessage;
     // 任务持有文件句柄；连接清理时自动释放。
     std::shared_ptr<FileDownloadTask> download;
+    std::shared_ptr<int> identity = std::make_shared<int>(0);
 	clientSession()
 	{
 		receiveBuffer.reserve(4 * 1024);
@@ -209,6 +212,8 @@ bool HandleLoginRequest(const ParsedClientMessage& parsed);
 bool HandleChatRequest(int clientFd, int epollFd, const ParsedClientMessage& parsed);
 bool HandleFileSendRequest(int clientFd, FileUploadOperation operation,
     const ParsedClientMessage& parsed, FileTransferResult& result);
+bool CompleteStreamUpload(int clientFd, std::uint64_t transferId, std::uint64_t size, FileTransferResult& result);
+bool CancelStreamUploadRecord(const std::string& account, std::uint32_t roomId, std::uint64_t transferId);
 bool HandleFileDownLoadRequest(int clientFd, FileDownloadOperation operation,
     const ParsedClientMessage& parsed, FileTransferResult& result);
 bool IsFileDownloadTask(int clientFd, std::uint64_t transferId);

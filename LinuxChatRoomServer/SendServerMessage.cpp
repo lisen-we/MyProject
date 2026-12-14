@@ -275,3 +275,19 @@ bool SendFileDownloadResponse(int clientFd, int epollFd, bool succeeded,
     return QueueClientFrame(clientFd, epollFd,
         reinterpret_cast<const char*>(frame.data()), frame.size());
 }
+
+bool SendStreamUploadResponse(int clientFd, int epollFd, bool succeeded, const FileTransferResult& result,
+    std::uint16_t port, const std::array<unsigned char, 16>& token)
+{
+    if (result.errorMessage.size() > 65535) return false;
+    std::vector<unsigned char> frame;
+    PutHeader(frame, static_cast<std::uint32_t>(37 + result.errorMessage.size()), ClientCommandType::StreamUploadRequest);
+    frame.push_back(succeeded ? 1 : 0);
+    Put64(frame, result.fileId);
+    Put64(frame, result.transferId);
+    Put16(frame, port);
+    frame.insert(frame.end(), token.begin(), token.end());
+    Put16(frame, static_cast<std::uint16_t>(result.errorMessage.size()));
+    frame.insert(frame.end(), result.errorMessage.begin(), result.errorMessage.end());
+    return QueueClientFrame(clientFd, epollFd, reinterpret_cast<const char*>(frame.data()), frame.size());
+}

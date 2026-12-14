@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <array>
 struct UserProfile;
 struct FileTransferResult;
 enum class ClientCommandType : std::uint8_t;
@@ -49,3 +50,5 @@ bool SendFileTransferResult(int clientFd, int epollFd, ClientCommandType type,
     bool succeeded, const FileTransferResult& result);
 bool SendFileDownloadResponse(int clientFd, int epollFd, bool succeeded,
     const FileTransferResult& result);
+bool SendStreamUploadResponse(int clientFd, int epollFd, bool succeeded, const FileTransferResult& result,
+    std::uint16_t port, const std::array<unsigned char, 16>& token);

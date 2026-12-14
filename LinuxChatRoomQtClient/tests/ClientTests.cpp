@@ -117,6 +117,17 @@ namespace
         return body;
     }
 
+    QByteArray StreamUploadBody(quint16 port)
+    {
+        QByteArray body(1, '\1');
+        Put64(body, 1001);
+        Put64(body, 2001);
+        Put16(body, port);
+        body.append(QByteArray(16, 't'));
+        PutText(body, QString());
+        return body;
+    }
+
     QByteArray DownloadChunkFrame(quint64 transferId = 2001, quint64 offset = 0,
         const QByteArray& data = QByteArray::fromHex("00ff01"))
     {
@@ -184,9 +195,9 @@ private slots:
             ClientCommandType::FileUploadComplete, ClientCommandType::FileUploadCancel,
             ClientCommandType::FileDownloadRequest, ClientCommandType::FileDownloadChunk,
             ClientCommandType::FileDownloadComplete, ClientCommandType::CreateUserRequest,
-            ClientCommandType::SelfInformationRequest
+            ClientCommandType::SelfInformationRequest, ClientCommandType::StreamUploadRequest
         };
-        const quint8 wireValues[] = {0x08, 0x10, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x28};
+        const quint8 wireValues[] = {0x08, 0x10, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x28, 0x30};
         for (std::size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i)
         {
             QCOMPARE(static_cast<quint8>(types[i]), wireValues[i]);
@@ -230,7 +241,7 @@ private slots:
         const QString path = temp.filePath(QStringLiteral("upload.bin"));
         QFile source(path);
         QVERIFY(source.open(QIODevice::WriteOnly));
-        const QByteArray data(65536 + 17, 'x');
+        const QByteArray data(2 * 1024 * 1024 + 17, 'x');
         QCOMPARE(source.write(data), qint64(data.size()));
         source.close();
         auto& client = ClientConnection::Instance();
@@ -240,21 +251,21 @@ private slots:
         Put32(create, 1);
         Put64(create, data.size());
         PutText(create, QStringLiteral("upload.bin"));
-        const QByteArray request = Frame(ClientCommandType::FileUploadRequest, create);
+        const QByteArray request = Frame(ClientCommandType::StreamUploadRequest, create);
         QCOMPARE(mock.Take(request.size()), request);
-        mock.Reply(Frame(ClientCommandType::FileUploadRequest, TransferBody(true, 1001, 2001, 0)));
-        QByteArray chunk;
-        Put64(chunk, 2001); Put64(chunk, 0); chunk.append(data.left(65536));
-        QByteArray expected = Frame(ClientCommandType::FileChunk, chunk);
-        QCOMPARE(mock.Take(expected.size()), expected);
-        mock.Reply(Frame(ClientCommandType::FileChunk, TransferBody(true, 1001, 2001, 65536)));
-        chunk.clear(); Put64(chunk, 2001); Put64(chunk, 65536); chunk.append(data.mid(65536));
-        expected = Frame(ClientCommandType::FileChunk, chunk);
-        QCOMPARE(mock.Take(expected.size()), expected);
-        mock.Reply(Frame(ClientCommandType::FileChunk, TransferBody(true, 1001, 2001, data.size())));
-        QByteArray finish; Put64(finish, 2001);
-        expected = Frame(ClientCommandType::FileUploadComplete, finish);
-        QCOMPARE(mock.Take(expected.size()), expected);
+        QTcpServer dataServer;
+        QVERIFY(dataServer.listen(QHostAddress::LocalHost, 0));
+        mock.Reply(Frame(ClientCommandType::StreamUploadRequest, StreamUploadBody(dataServer.serverPort())));
+        QTRY_VERIFY(dataServer.hasPendingConnections());
+        QScopedPointer<QTcpSocket> dataPeer(dataServer.nextPendingConnection());
+        QByteArray received;
+        connect(dataPeer.data(), &QTcpSocket::readyRead, &client, [&]() { received.append(dataPeer->readAll()); });
+        received.append(dataPeer->readAll());
+        QTRY_COMPARE(received.size(), data.size() + 24);
+        QByteArray expected; Put64(expected, 2001); expected.append(QByteArray(16, 't')); expected.append(data);
+        QCOMPARE(received, expected);
+        QTRY_COMPARE(dataPeer->state(), QAbstractSocket::UnconnectedState);
+        QVERIFY(finished.isEmpty());
         mock.Reply(Frame(ClientCommandType::FileUploadComplete, TransferBody(true, 1001, 2001, data.size())));
         QTRY_COMPARE(finished.size(), 1);
         QVERIFY(finished.at(0).at(0).toBool());
@@ -422,10 +433,10 @@ private slots:
         QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
         QVERIFY(client.StartFileUpload(source.fileName(), 1));
         QByteArray create; Put32(create, 1); Put64(create, 3); PutText(create, "upload.bin");
-        QCOMPARE(mock.Take(Frame(ClientCommandType::FileUploadRequest, create).size()),
-                 Frame(ClientCommandType::FileUploadRequest, create));
+        QCOMPARE(mock.Take(Frame(ClientCommandType::StreamUploadRequest, create).size()),
+                 Frame(ClientCommandType::StreamUploadRequest, create));
         client.CancelFileTransfer();
-        mock.Reply(Frame(ClientCommandType::FileUploadRequest, TransferBody(true, 1001, 2001, 0)));
+        mock.Reply(Frame(ClientCommandType::StreamUploadRequest, StreamUploadBody(1234)));
         QByteArray cancel; Put64(cancel, 2001);
         QCOMPARE(mock.Take(Frame(ClientCommandType::FileUploadCancel, cancel).size()),
                  Frame(ClientCommandType::FileUploadCancel, cancel));
@@ -433,6 +444,61 @@ private slots:
         QTRY_COMPARE(finished.size(), 1);
         QVERIFY(!finished.at(0).at(0).toBool());
         QVERIFY(!client.IsFileTransferActive());
+    }
+
+    void cancelUploadDuringDataTransfer()
+    {
+        MockServer mock;
+        QVERIFY(mock.Login());
+        QVERIFY(mock.LoadProfile());
+        QTemporaryDir temp;
+        QFile source(temp.filePath("large.bin"));
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        QVERIFY(source.resize(16 * 1024 * 1024));
+        source.close();
+        auto& client = ClientConnection::Instance();
+        QSignalSpy finished(&client, &ClientConnection::FileTransferFinished);
+        QVERIFY(client.StartFileUpload(source.fileName(), 1));
+        QByteArray create; Put32(create, 1); Put64(create, 16 * 1024 * 1024); PutText(create, "large.bin");
+        QCOMPARE(mock.Take(Frame(ClientCommandType::StreamUploadRequest, create).size()),
+                 Frame(ClientCommandType::StreamUploadRequest, create));
+        QTcpServer dataServer;
+        QVERIFY(dataServer.listen(QHostAddress::LocalHost, 0));
+        mock.Reply(Frame(ClientCommandType::StreamUploadRequest, StreamUploadBody(dataServer.serverPort())));
+        QTRY_VERIFY(dataServer.hasPendingConnections());
+        QScopedPointer<QTcpSocket> dataPeer(dataServer.nextPendingConnection());
+        client.CancelFileTransfer();
+        QByteArray cancel; Put64(cancel, 2001);
+        QCOMPARE(mock.Take(Frame(ClientCommandType::FileUploadCancel, cancel).size()),
+                 Frame(ClientCommandType::FileUploadCancel, cancel));
+        mock.Reply(Frame(ClientCommandType::FileUploadCancel, TransferBody(true, 1001, 2001, 0)));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(!finished.at(0).at(0).toBool());
+        QVERIFY(!client.IsFileTransferActive());
+        QVERIFY(client.IsConnected());
+    }
+
+    void streamUploadResponseIsValidated()
+    {
+        QByteArray good = Frame(ClientCommandType::StreamUploadRequest, StreamUploadBody(9528));
+        for (int split = 0; split < good.size(); ++split)
+        {
+            QByteArray buffer = good.left(split);
+            ServerResponse response;
+            QString error;
+            QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Incomplete);
+            buffer.append(good.mid(split));
+            QCOMPARE(TakeServerResponse(buffer, response, error), ResponseReadResult::Complete);
+            QCOMPARE(response.streamUpload.fileId, quint64(1001));
+            QCOMPARE(response.streamUpload.transferId, quint64(2001));
+            QCOMPARE(response.streamUpload.port, quint16(9528));
+            QCOMPARE(response.streamUpload.token, QByteArray(16, 't'));
+            QVERIFY(buffer.isEmpty());
+        }
+        QByteArray invalid = Frame(ClientCommandType::StreamUploadRequest, StreamUploadBody(0));
+        ServerResponse response;
+        QString error;
+        QCOMPARE(TakeServerResponse(invalid, response, error), ResponseReadResult::Invalid);
     }
 
     void invalidDownloadChunkPreservesDestination()
