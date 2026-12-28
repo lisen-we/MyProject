@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ServerSocket.h"
+#include <stdexcept>
 
 namespace
 {
@@ -13,12 +14,16 @@ namespace
         output.push_back(static_cast<BYTE>(value));
     }
 
-    void WritePacketDword(std::vector<BYTE>& output, DWORD value)
+    void WritePacketPrefix(BYTE* output, DWORD length, WORD command)
     {
-        output.push_back(static_cast<BYTE>(value >> 24));
-        output.push_back(static_cast<BYTE>(value >> 16));
-        output.push_back(static_cast<BYTE>(value >> 8));
-        output.push_back(static_cast<BYTE>(value));
+        output[0] = static_cast<BYTE>(Cpacket::Head >> 8);
+        output[1] = static_cast<BYTE>(Cpacket::Head);
+        output[2] = static_cast<BYTE>(length >> 24);
+        output[3] = static_cast<BYTE>(length >> 16);
+        output[4] = static_cast<BYTE>(length >> 8);
+        output[5] = static_cast<BYTE>(length);
+        output[6] = static_cast<BYTE>(command >> 8);
+        output[7] = static_cast<BYTE>(command);
     }
 
     WORD ReadPacketWord(const BYTE* data)
@@ -34,15 +39,40 @@ namespace
             static_cast<DWORD>(data[3]);
     }
 
-    WORD PacketChecksum(const BYTE* data, size_t size)
+    WORD PacketChecksum(const BYTE* data, size_t size, WORD initial = 0)
     {
-        unsigned long sum = 0;
+        unsigned long sum = initial;
         for (size_t i = 0; i < size; ++i)
         {
             sum += data[i];
         }
         return static_cast<WORD>(sum & 0xFFFF);
     }
+}
+
+Cpacket::Cpacket(WORD command, const BYTE* data, size_t size)
+    : sHead(Head), nLength(0), sCmd(command), sSum(0)
+{
+    if (size > MaxDataLength)
+    {
+        throw std::length_error("Packet data exceeds the maximum length");
+    }
+    if (data == nullptr && size != 0)
+    {
+        throw std::invalid_argument("Packet data is null");
+    }
+
+    if (size != 0)
+    {
+        strData.assign(reinterpret_cast<const char*>(data), size);
+    }
+    nLength = static_cast<DWORD>(size);
+
+    BYTE prefix[PacketPrefixSize];
+    WritePacketPrefix(prefix, nLength, sCmd);
+    const WORD prefixSum = PacketChecksum(prefix, sizeof(prefix));
+    sSum = PacketChecksum(reinterpret_cast<const BYTE*>(strData.data()),
+        strData.size(), prefixSum);
 }
 
 bool Cpacket::Encode(std::vector<BYTE>& output) const
@@ -54,9 +84,8 @@ bool Cpacket::Encode(std::vector<BYTE>& output) const
 
     output.clear();
     output.reserve(PacketOverhead + strData.size());
-    WritePacketWord(output, Head);
-    WritePacketDword(output, static_cast<DWORD>(strData.size()));
-    WritePacketWord(output, sCmd);
+    output.resize(PacketPrefixSize);
+    WritePacketPrefix(output.data(), static_cast<DWORD>(strData.size()), sCmd);
     for (unsigned char byte : strData)
     {
         output.push_back(static_cast<BYTE>(byte));
@@ -287,9 +316,41 @@ void CServerSocket::DealCommand()
 }
 bool CServerSocket::Send(const char* pData, int nSize)
 {
-    if (m_clientSocket == -1) return false;
-    return send(m_clientSocket, pData, nSize, 0) > 0;
+    if (m_clientSocket == INVALID_SOCKET || nSize < 0 ||
+        (pData == nullptr && nSize != 0))
+    {
+        return false;
+    }
+
+    int sent = 0;
+    while (sent < nSize)
+    {
+        const int count = send(m_clientSocket, pData + sent, nSize - sent, 0);
+        if (count == SOCKET_ERROR)
+        {
+            fprintf(stderr, "send failed: %d\n", WSAGetLastError());
+            return false;
+        }
+        if (count == 0)
+        {
+            return false;
+        }
+        sent += count;
+    }
+    return true;
 }
+
+bool CServerSocket::Send(const Cpacket& pack)
+{
+    std::vector<BYTE> encoded;
+    if (!pack.Encode(encoded))
+    {
+        return false;
+    }
+    return Send(reinterpret_cast<const char*>(encoded.data()),
+        static_cast<int>(encoded.size()));
+}
+
 void CServerSocket::CloseClient()
 {
     if (m_clientSocket != INVALID_SOCKET)

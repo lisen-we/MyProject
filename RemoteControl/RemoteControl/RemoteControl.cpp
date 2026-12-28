@@ -5,6 +5,7 @@
 #include "framework.h"
 #include "RemoteControl.h"
 #include "ServerSocket.h"
+#include <direct.h>
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -16,6 +17,67 @@
 CWinApp theApp;
 
 using namespace std;
+void Dump(const BYTE* data, size_t size)
+{
+    if (data == nullptr && size != 0)
+    {
+        OutputDebugStringA("Dump: null data\n");
+        return;
+    }
+
+    static const char hex[] = "0123456789ABCDEF";
+    std::string text;
+    for (size_t i = 0; i < size; ++i)
+    {
+        if (i != 0)
+        {
+            text += ' ';
+        }
+        text += hex[data[i] >> 4];
+        text += hex[data[i] & 0x0F];
+    }
+    text += '\n';
+    OutputDebugStringA(text.c_str());
+}
+
+std::string MakeDriverInfo()
+{
+    const DWORD drives = GetLogicalDrives();
+    if (drives == 0)
+    {
+        char message[96];
+        snprintf(message, sizeof(message), "GetLogicalDrives failed: %lu\n", GetLastError());
+        OutputDebugStringA(message);
+        return {};
+    }
+
+    std::string result;
+    for (unsigned int i = 0; i < 26; ++i)
+    {
+        if ((drives & (1UL << i)) != 0)
+        {
+            if (!result.empty())
+            {
+                result += ',';
+            }
+            result += static_cast<char>('A' + i);
+        }
+    }
+
+    const Cpacket packet(1, reinterpret_cast<const BYTE*>(result.data()), result.size());
+    std::vector<BYTE> encoded;
+    if (packet.Encode(encoded))
+    {
+        Dump(encoded.data(), encoded.size());
+        if (!CServerSocket::getInstance()->Send(
+                reinterpret_cast<const char*>(encoded.data()),
+                static_cast<int>(encoded.size())))
+        {
+            OutputDebugStringA("MakeDriverInfo: packet send failed\n");
+        }
+    }
+    return result;
+}
 
 int main()
 {

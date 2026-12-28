@@ -18,6 +18,8 @@ public:
     static constexpr DWORD MaxDataLength = 1024 * 1024;
 
     Cpacket() : sHead(Head), nLength(0), sCmd(0), sSum(0) {}
+    Cpacket(WORD command, const BYTE* data, size_t size);
+    Cpacket(const Cpacket& packet) = default;
     Cpacket& operator=(const Cpacket& pack) = default;
 
     bool Encode(std::vector<BYTE>& output) const;
@@ -40,6 +42,7 @@ public:
     bool AcceptClient();
     void DealCommand();
     bool Send(const char* pData, int nSize);
+    bool Send(const Cpacket& pack);
     void CloseClient();
     void CloseServer();
 
@@ -62,6 +65,7 @@ private:
     static CHelper m_helper;
 
     int m_startupError;
+    Cpacket m_packet;
     SOCKET m_serverSocket = INVALID_SOCKET;
     SOCKET m_clientSocket = INVALID_SOCKET;
 };
