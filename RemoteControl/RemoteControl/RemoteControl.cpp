@@ -4,6 +4,7 @@
 #include "pch.h"
 #include "framework.h"
 #include "RemoteControl.h"
+#include "ServerSocket.h"
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -33,7 +34,34 @@ int main()
         }
         else
         {
-            // TODO: 在此处为应用程序的行为编写代码。
+            //通过这种方式创建的ServerSocket全局唯一
+            CServerSocket* server = CServerSocket::getInstance();
+            int count = 0;
+            if (!server->InitSocket())
+            {
+                MessageBox(NULL, _T("网络初始化异常，请检查网络状态"), _T("网络初始化失败"), MB_OK | MB_ICONERROR);
+                exit(0);
+            }
+            while (true)
+            {
+                if (!server->AcceptClient())
+                {
+                    count++;
+                    if (count >= 3)
+                    {
+                        MessageBox(NULL, _T("多次无法正常接入用户，结束程序"),
+                            _T("接入用户失败"), MB_OK | MB_ICONERROR);
+                        return 1;
+                    }
+
+                    fprintf(stderr, "Accept failed, retry: %d\n", count);
+                    continue;
+                }
+
+                count = 0;
+                server->DealCommand();
+                server->CloseClient();
+            }
         }
     }
     else
