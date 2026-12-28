@@ -1,6 +1,35 @@
 #pragma once
 #include "framework.h"
+#include <string>
+#include <vector>
 
+// 发送的数据包定义
+class Cpacket
+{
+public:
+    enum class ParseResult
+    {
+        Complete,
+        Incomplete,
+        Invalid
+    };
+
+    static constexpr WORD Head = 0xFFFE;
+    static constexpr DWORD MaxDataLength = 1024 * 1024;
+
+    Cpacket() : sHead(Head), nLength(0), sCmd(0), sSum(0) {}
+    Cpacket& operator=(const Cpacket& pack) = default;
+
+    bool Encode(std::vector<BYTE>& output) const;
+    static ParseResult TryDecode(const BYTE* data, size_t size,
+        Cpacket& packet, size_t& consumed);
+
+    WORD sHead;
+    DWORD nLength;
+    WORD sCmd; // 控制命令
+    std::string strData;
+    WORD sSum; // 和校验
+};
 // 单线程 TCP 回显服务器，每次处理一个客户端。
 class CServerSocket
 {
