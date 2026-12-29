@@ -3,6 +3,18 @@
 #include <string>
 #include <vector>
 
+enum class PacketCommand : WORD
+{
+    None = 0,
+    ListDrives = 1, //枚举磁盘
+    ListDirectory = 2  //枚举文件夹
+};
+
+constexpr WORD CommandValue(PacketCommand command) noexcept
+{
+    return static_cast<WORD>(command);
+}
+
 // 发送的数据包定义
 class Cpacket
 {
@@ -17,8 +29,8 @@ public:
     static constexpr WORD Head = 0xFFFE;
     static constexpr DWORD MaxDataLength = 1024 * 1024;
 
-    Cpacket() : sHead(Head), nLength(0), sCmd(0), sSum(0) {}
-    Cpacket(WORD command, const BYTE* data, size_t size);
+    Cpacket() : sHead(Head), nLength(0), sCmd(PacketCommand::None), sSum(0) {}
+    Cpacket(PacketCommand command, const BYTE* data, size_t size);
     Cpacket(const Cpacket& packet) = default;
     Cpacket& operator=(const Cpacket& pack) = default;
 
@@ -28,7 +40,7 @@ public:
 
     WORD sHead;
     DWORD nLength;
-    WORD sCmd; // 控制命令
+    PacketCommand sCmd; // 控制命令
     std::string strData;
     WORD sSum; // 和校验
 };
@@ -43,6 +55,8 @@ public:
     void DealCommand();
     bool Send(const char* pData, int nSize);
     bool Send(const Cpacket& pack);
+    PacketCommand GetPackCmd();
+    bool GetFilePath(std::string& strPath);
     void CloseClient();
     void CloseServer();
 

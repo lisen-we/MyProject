@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ServerSocket.h"
+#include "RemoteControl.h"
 #include <stdexcept>
 
 namespace
@@ -50,7 +51,7 @@ namespace
     }
 }
 
-Cpacket::Cpacket(WORD command, const BYTE* data, size_t size)
+Cpacket::Cpacket(PacketCommand command, const BYTE* data, size_t size)
     : sHead(Head), nLength(0), sCmd(command), sSum(0)
 {
     if (size > MaxDataLength)
@@ -69,7 +70,7 @@ Cpacket::Cpacket(WORD command, const BYTE* data, size_t size)
     nLength = static_cast<DWORD>(size);
 
     BYTE prefix[PacketPrefixSize];
-    WritePacketPrefix(prefix, nLength, sCmd);
+    WritePacketPrefix(prefix, nLength, CommandValue(sCmd));
     const WORD prefixSum = PacketChecksum(prefix, sizeof(prefix));
     sSum = PacketChecksum(reinterpret_cast<const BYTE*>(strData.data()),
         strData.size(), prefixSum);
@@ -85,7 +86,7 @@ bool Cpacket::Encode(std::vector<BYTE>& output) const
     output.clear();
     output.reserve(PacketOverhead + strData.size());
     output.resize(PacketPrefixSize);
-    WritePacketPrefix(output.data(), static_cast<DWORD>(strData.size()), sCmd);
+    WritePacketPrefix(output.data(), static_cast<DWORD>(strData.size()), CommandValue(sCmd));
     for (unsigned char byte : strData)
     {
         output.push_back(static_cast<BYTE>(byte));
@@ -138,7 +139,7 @@ Cpacket::ParseResult Cpacket::TryDecode(const BYTE* data, size_t size,
 
     packet.sHead = Head;
     packet.nLength = dataLength;
-    packet.sCmd = ReadPacketWord(data + 6);
+    packet.sCmd = static_cast<PacketCommand>(ReadPacketWord(data + 6));
     packet.strData.assign(reinterpret_cast<const char*>(data + PacketPrefixSize), dataLength);
     packet.sSum = expectedSum;
     consumed = packetSize;
@@ -228,6 +229,7 @@ bool CServerSocket::AcceptClient()
         m_clientSocket = accept(m_serverSocket, (sockaddr*)&client_addr, &client_addr_size);
         if (m_clientSocket != INVALID_SOCKET)
         {
+            m_packet = Cpacket();
             return true;
         }
 
@@ -282,28 +284,22 @@ void CServerSocket::DealCommand()
                 return;
             }
 
-            std::vector<BYTE> response;
-            if (!packet.Encode(response))
+            // Process each complete command while its client is still connected.
+            m_packet = packet;
+            if (packet.sCmd == PacketCommand::ListDrives)
             {
-                fprintf(stderr, "Failed to encode response packet.\n");
-                return;
+                MakeDriverInfo();
             }
-            size_t sent = 0;
-            while (sent < response.size())
+            else if (packet.sCmd == PacketCommand::ListDirectory)
             {
-                const int count = send(m_clientSocket,
-                    reinterpret_cast<const char*>(response.data() + sent),
-                    static_cast<int>(response.size() - sent), 0);
-                if (count == SOCKET_ERROR)
-                {
-                    fprintf(stderr, "send failed: %d\n", WSAGetLastError());
-                    return;
-                }
-                if (count == 0)
+                if (MakeDirectoryInfo() != 0)
                 {
                     return;
                 }
-                sent += static_cast<size_t>(count);
+            }
+            else if (!Send(packet))
+            {
+                return;
             }
             offset += consumed;
         }
@@ -350,7 +346,20 @@ bool CServerSocket::Send(const Cpacket& pack)
     return Send(reinterpret_cast<const char*>(encoded.data()),
         static_cast<int>(encoded.size()));
 }
-
+PacketCommand CServerSocket::GetPackCmd()
+{
+    //返回经过DealCommand处理之后pack中保存的命令信息
+    return m_packet.sCmd;
+}
+bool CServerSocket::GetFilePath(std::string& strPath)
+{
+    if (m_packet.sCmd == PacketCommand::ListDirectory)
+    {
+        strPath = m_packet.strData;
+        return true;
+    }
+    return false;
+}
 void CServerSocket::CloseClient()
 {
     if (m_clientSocket != INVALID_SOCKET)
