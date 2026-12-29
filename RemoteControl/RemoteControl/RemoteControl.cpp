@@ -6,6 +6,7 @@
 #include "RemoteControl.h"
 #include "ServerSocket.h"
 #include <direct.h>
+#include <shellapi.h>
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -48,7 +49,7 @@ namespace
             reinterpret_cast<const BYTE*>(payload.data()), payload.size());
         return CServerSocket::getInstance()->Send(response);
     }
-
+    //向客户端发送标记错误信息的数据包
     int SendDirectoryError(DWORD error)
     {
         const std::string payload =
@@ -68,6 +69,7 @@ namespace
         HANDLE m_handle;
     };
 
+    //input为传入的窄字符串路径字符串，output为输出的宽字符路径字符串
     bool ToWidePath(const std::string& input, std::wstring& output, DWORD& error)
     {
         if (input.empty() || input.find('\0') != std::string::npos)
@@ -138,6 +140,136 @@ namespace
     }
 }
 
+namespace
+{
+    // The first response is UTF-8 JSON; successful downloads then carry raw
+    // file chunks and end with an empty packet. A broken stream closes the socket.
+    bool SendFileStatus(PacketCommand command, DWORD error, ULONGLONG size = 0)
+    {
+        std::string payload;
+        if (error != ERROR_SUCCESS)
+        {
+            payload = "{\"ok\":false,\"error\":" + std::to_string(error) + "}";
+        }
+        else if (command == PacketCommand::DownLoadFile)
+        {
+            payload = "{\"ok\":true,\"size\":\"" + std::to_string(size) + "\"}";
+        }
+        else
+        {
+            payload = "{\"ok\":true}";
+        }
+        return CServerSocket::getInstance()->Send(Cpacket(command,
+            reinterpret_cast<const BYTE*>(payload.data()), payload.size()));
+    }
+
+    class FileHandle
+    {
+    public:
+        explicit FileHandle(HANDLE handle) : m_handle(handle) {}
+        ~FileHandle() { if (m_handle != INVALID_HANDLE_VALUE) CloseHandle(m_handle); }
+        FileHandle(const FileHandle&) = delete;
+        FileHandle& operator=(const FileHandle&) = delete;
+        HANDLE get() const { return m_handle; }
+    private:
+        HANDLE m_handle;
+    };
+
+    bool GetWideFilePath(std::wstring& path, DWORD& error)
+    {
+        std::string utf8Path;
+        if (!CServerSocket::getInstance()->GetFilePath(utf8Path))
+        {
+            error = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+        return ToWidePath(utf8Path, path, error);
+    }
+}
+
+int OpenFile()
+{
+    std::wstring path;
+    DWORD error = ERROR_SUCCESS;
+    if (!GetWideFilePath(path, error))
+    {
+        return SendFileStatus(PacketCommand::OpenFile, error) ? 0 : -1;
+    }
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+    {
+        error = GetLastError();
+    }
+    else if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    {
+        error = ERROR_DIRECTORY;
+    }
+    else
+    {
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = L"open";
+        info.lpFile = path.c_str();
+        info.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&info))
+        {
+            error = GetLastError();
+            if (error == ERROR_SUCCESS) error = ERROR_GEN_FAILURE;
+        }
+    }
+    return SendFileStatus(PacketCommand::OpenFile, error) ? 0 : -1;
+}
+
+int DownloadFile()
+{
+    std::wstring path;
+    DWORD error = ERROR_SUCCESS;
+    if (!GetWideFilePath(path, error))
+    {
+        return SendFileStatus(PacketCommand::DownLoadFile, error) ? 0 : -1;
+    }
+    FileHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE)
+    {
+        return SendFileStatus(PacketCommand::DownLoadFile, GetLastError()) ? 0 : -1;
+    }
+    if (GetFileType(file.get()) != FILE_TYPE_DISK)
+    {
+        return SendFileStatus(PacketCommand::DownLoadFile, ERROR_INVALID_PARAMETER) ? 0 : -1;
+    }
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(file.get(), &fileSize))
+    {
+        return SendFileStatus(PacketCommand::DownLoadFile, GetLastError()) ? 0 : -1;
+    }
+    ULONGLONG remaining = static_cast<ULONGLONG>(fileSize.QuadPart);
+    if (!SendFileStatus(PacketCommand::DownLoadFile, ERROR_SUCCESS, remaining))
+    {
+        return -1;
+    }
+    BYTE buffer[64 * 1024];
+    while (remaining != 0)
+    {
+        const DWORD requested = static_cast<DWORD>(
+            remaining < sizeof(buffer) ? remaining : sizeof(buffer));
+        DWORD received = 0;
+        if (!ReadFile(file.get(), buffer, requested, &received, nullptr) || received == 0)
+        {
+            return -1;
+        }
+        if (!CServerSocket::getInstance()->Send(
+                Cpacket(PacketCommand::DownLoadFile, buffer, received)))
+        {
+            return -1;
+        }
+        remaining -= received;
+    }
+    return CServerSocket::getInstance()->Send(
+        Cpacket(PacketCommand::DownLoadFile, nullptr, 0)) ? 0 : -1;
+}
+
 int MakeDirectoryInfo()
 {
     std::string path;
@@ -153,6 +285,7 @@ int MakeDirectoryInfo()
         return SendDirectoryError(error);
     }
 
+    //检查传入的路径是否存在以及是否是目录，W结尾的接口表示传入的字符串是宽字符串，A-窄字符串
     const DWORD attributes = GetFileAttributesW(widePath.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES)
     {
@@ -172,6 +305,7 @@ int MakeDirectoryInfo()
     pattern += L'*';
 
     WIN32_FIND_DATAW entry{};
+    //根据传入的宽字符串来创建搜索句柄，返回到entry中
     HANDLE handle = FindFirstFileW(pattern.c_str(), &entry);
     if (handle == INVALID_HANDLE_VALUE)
     {
@@ -182,12 +316,14 @@ int MakeDirectoryInfo()
         }
         return SendDirectoryError(error);
     }
+    //将搜索句柄转交给DirectorySearch，由其管理搜索句柄的生命周期
     DirectorySearch search(handle);
 
     std::string payload = "{\"ok\":true,\"entries\":[";
     bool first = true;
     while (true)
     {
+        //跳过当前目录和上一级目录
         if (wcscmp(entry.cFileName, L".") != 0 &&
             wcscmp(entry.cFileName, L"..") != 0)
         {

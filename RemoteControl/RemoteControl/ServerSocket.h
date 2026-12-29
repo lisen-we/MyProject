@@ -7,7 +7,9 @@ enum class PacketCommand : WORD
 {
     None = 0,
     ListDrives = 1, //枚举磁盘
-    ListDirectory = 2  //枚举文件夹
+    ListDirectory = 2,  //枚举文件夹
+    OpenFile = 3, //打开文件
+    DownLoadFile = 4 //下载文件
 };
 
 constexpr WORD CommandValue(PacketCommand command) noexcept
@@ -19,6 +21,7 @@ constexpr WORD CommandValue(PacketCommand command) noexcept
 class Cpacket
 {
 public:
+    //枚举解析结果
     enum class ParseResult
     {
         Complete,
@@ -33,7 +36,7 @@ public:
     Cpacket(PacketCommand command, const BYTE* data, size_t size);
     Cpacket(const Cpacket& packet) = default;
     Cpacket& operator=(const Cpacket& pack) = default;
-
+    //将当前的数据包转换成可以使用TCP发送的字节流
     bool Encode(std::vector<BYTE>& output) const;
     static ParseResult TryDecode(const BYTE* data, size_t size,
         Cpacket& packet, size_t& consumed);

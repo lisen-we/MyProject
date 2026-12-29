@@ -200,7 +200,7 @@ bool CServerSocket::InitSocket(unsigned short port)
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(port);
     if (bind(m_serverSocket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR)
     {
@@ -216,7 +216,7 @@ bool CServerSocket::InitSocket(unsigned short port)
         return false;
     }
 
-    printf("Listening on 0.0.0.0:%hu\n", port);
+    printf("Listening on 127.0.0.1:%hu\n", port);
     return true;
 }
 
@@ -297,6 +297,20 @@ void CServerSocket::DealCommand()
                     return;
                 }
             }
+            else if (packet.sCmd == PacketCommand::OpenFile)
+            {
+                if (OpenFile() != 0)
+                {
+                    return;
+                }
+            }
+            else if (packet.sCmd == PacketCommand::DownLoadFile)
+            {
+                if (DownloadFile() != 0)
+                {
+                    return;
+                }
+            }
             else if (!Send(packet))
             {
                 return;
@@ -353,7 +367,9 @@ PacketCommand CServerSocket::GetPackCmd()
 }
 bool CServerSocket::GetFilePath(std::string& strPath)
 {
-    if (m_packet.sCmd == PacketCommand::ListDirectory)
+    if (m_packet.sCmd == PacketCommand::ListDirectory ||
+        m_packet.sCmd == PacketCommand::OpenFile ||
+        m_packet.sCmd == PacketCommand::DownLoadFile)
     {
         strPath = m_packet.strData;
         return true;
