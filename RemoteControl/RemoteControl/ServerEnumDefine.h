@@ -8,6 +8,7 @@ enum class PacketCommand : WORD
     OpenFile = 3, //打开文件
     DownLoadFile = 4, //下载文件
     MouseEvent = 5, //鼠标操作
+    ScreenCapture = 6,
 };
 constexpr WORD CommandValue(PacketCommand command) noexcept
 {

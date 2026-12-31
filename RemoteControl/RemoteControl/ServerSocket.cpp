@@ -2,6 +2,7 @@
 #include "ServerSocket.h"
 #include "FileOperations.h"
 #include "MouseOperations.h"
+#include "ScreenOperations.h"
 #include <stdexcept>
 
 namespace
@@ -326,6 +327,13 @@ void CServerSocket::DealCommand()
             else if (packet.sCmd == PacketCommand::MouseEvent)
             {
                 if (MouseEvent() != 0)
+                {
+                    return;
+                }
+            }
+            else if (packet.sCmd == PacketCommand::ScreenCapture)
+            {
+                if (SendScreen(packet) != 0)
                 {
                     return;
                 }

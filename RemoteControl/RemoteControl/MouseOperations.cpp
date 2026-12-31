@@ -42,7 +42,7 @@ int MouseEvent()
     {
         return SendMouseStatus(ERROR_INVALID_DATA) ? 0 : -1;
     }
-
+    //获取显示器边界
     const LONGLONG left = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const LONGLONG top = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const LONGLONG width = GetSystemMetrics(SM_CXVIRTUALSCREEN);

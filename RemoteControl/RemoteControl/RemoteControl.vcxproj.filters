@@ -21,6 +21,9 @@
     <ClInclude Include="FileUtils.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="ScreenOperations.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
     <ClInclude Include="MouseOperations.h">
       <Filter>头文件</Filter>
     </ClInclude>
@@ -51,6 +54,9 @@
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="FileUtils.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="ScreenOperations.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="MouseOperations.cpp">

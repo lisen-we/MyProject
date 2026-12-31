@@ -140,6 +140,7 @@
     <ClInclude Include="FileOperations.h" />
     <ClInclude Include="FileUtils.h" />
     <ClInclude Include="MouseOperations.h" />
+    <ClInclude Include="ScreenOperations.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="pch.h" />
     <ClInclude Include="RemoteControl.h" />
@@ -158,6 +159,7 @@
     <ClCompile Include="FileOperations.cpp" />
     <ClCompile Include="FileUtils.cpp" />
     <ClCompile Include="MouseOperations.cpp" />
+    <ClCompile Include="ScreenOperations.cpp" />
     <ClCompile Include="RemoteControl.cpp" />
     <ClCompile Include="ServerSocket.cpp" />
   </ItemGroup>
