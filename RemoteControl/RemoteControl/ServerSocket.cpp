@@ -40,6 +40,17 @@ namespace
             static_cast<DWORD>(data[3]);
     }
 
+    LONG ReadPacketCoordinate(const BYTE* data)
+    {
+        const DWORD raw = ReadPacketDword(data);
+        LONGLONG value = static_cast<LONGLONG>(raw);
+        if ((raw & 0x80000000UL) != 0)
+        {
+            value -= 0x100000000LL;
+        }
+        return static_cast<LONG>(value);
+    }
+
     WORD PacketChecksum(const BYTE* data, size_t size, WORD initial = 0)
     {
         unsigned long sum = initial;
@@ -311,6 +322,13 @@ void CServerSocket::DealCommand()
                     return;
                 }
             }
+            else if (packet.sCmd == PacketCommand::MouseEvent)
+            {
+                if (MouseEvent() != 0)
+                {
+                    return;
+                }
+            }
             else if (!Send(packet))
             {
                 return;
@@ -376,6 +394,41 @@ bool CServerSocket::GetFilePath(std::string& strPath)
     }
     return false;
 }
+bool CServerSocket::GetMouseEvent(MOUSE& mouse) const
+{
+    constexpr size_t MousePayloadSize = 12;
+    if (m_packet.sCmd != PacketCommand::MouseEvent ||
+        m_packet.strData.size() != MousePayloadSize)
+    {
+        return false;
+    }
+
+    const BYTE* data = reinterpret_cast<const BYTE*>(m_packet.strData.data());
+    const WORD action = ReadPacketWord(data);
+    const WORD button = ReadPacketWord(data + 2);
+    if (action > static_cast<WORD>(MouseAction::Move) ||
+        (button != static_cast<WORD>(MouseButton::Left) &&
+         button != static_cast<WORD>(MouseButton::Right) &&
+         button != static_cast<WORD>(MouseButton::Middle) &&
+         button != static_cast<WORD>(MouseButton::None)))
+    {
+        return false;
+    }
+
+    const MouseAction parsedAction = static_cast<MouseAction>(action);
+    const MouseButton parsedButton = static_cast<MouseButton>(button);
+    if ((parsedAction == MouseAction::Move) != (parsedButton == MouseButton::None))
+    {
+        return false;
+    }
+
+    mouse.mouseAction = parsedAction;
+    mouse.mouseButton = parsedButton;
+    mouse.ptXY.x = ReadPacketCoordinate(data + 4);
+    mouse.ptXY.y = ReadPacketCoordinate(data + 8);
+    return true;
+}
+
 void CServerSocket::CloseClient()
 {
     if (m_clientSocket != INVALID_SOCKET)

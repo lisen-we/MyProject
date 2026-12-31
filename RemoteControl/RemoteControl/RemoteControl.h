@@ -5,6 +5,7 @@
 #include <string>
 
 int MakeDirectoryInfo();
+std::string MakeDriverInfo();
 int OpenFile();
 int DownloadFile();
-std::string MakeDriverInfo();
+int MouseEvent();

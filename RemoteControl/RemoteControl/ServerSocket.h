@@ -2,20 +2,7 @@
 #include "framework.h"
 #include <string>
 #include <vector>
-
-enum class PacketCommand : WORD
-{
-    None = 0,
-    ListDrives = 1, //枚举磁盘
-    ListDirectory = 2,  //枚举文件夹
-    OpenFile = 3, //打开文件
-    DownLoadFile = 4 //下载文件
-};
-
-constexpr WORD CommandValue(PacketCommand command) noexcept
-{
-    return static_cast<WORD>(command);
-}
+#include "ServerEnumDefine.h"
 
 // 发送的数据包定义
 class Cpacket
@@ -47,6 +34,8 @@ public:
     std::string strData;
     WORD sSum; // 和校验
 };
+
+
 // 单线程 TCP 回显服务器，每次处理一个客户端。
 class CServerSocket
 {
@@ -60,6 +49,7 @@ public:
     bool Send(const Cpacket& pack);
     PacketCommand GetPackCmd();
     bool GetFilePath(std::string& strPath);
+    bool GetMouseEvent(MOUSE& mouse) const;
     void CloseClient();
     void CloseServer();
 
