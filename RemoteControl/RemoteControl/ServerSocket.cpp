@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "ServerSocket.h"
-#include "RemoteControl.h"
+#include "FileOperations.h"
+#include "MouseOperations.h"
 #include <stdexcept>
 
 namespace
